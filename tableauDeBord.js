@@ -433,7 +433,8 @@ async function loadAllTables() {
             Date: agendaTable.Date[index]
         }));
 
-        console.log('Tables chargées:', tablesData);
+        // Effectifs seulement : la console ne doit pas exposer le contenu des dossiers.
+        console.log(`Tables chargées : ${tablesData.ODJ.length} ligne(s) d'ODJ, ${tablesData.Agenda.length} date(s) d'agenda`);
         return true;
     } catch (error) {
         console.error('Erreur lors du chargement des tables:', error);
