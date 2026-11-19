@@ -557,7 +557,6 @@ td {
 th:nth-child(3),
 td:nth-child(3) {
     width: auto;
-    text-align: left;
     white-space: pre-wrap;
 }
 
