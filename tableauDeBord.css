@@ -17,7 +17,7 @@ body {
     margin: 0 auto;
     padding: 20px;
     background-color: #ffffff;
-    min-height: 100vh;
+    min-height: calc(100vh - var(--filigrane-hauteur, 0px)); /* filigrane en bas de fenêtre */
 }
 
 /* Onglets */
