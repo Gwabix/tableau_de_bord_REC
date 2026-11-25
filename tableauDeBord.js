@@ -373,19 +373,25 @@ function initWidget() {
     });
 
     // On initialise une seule fois (sinon une saisie en cours dans « Saisir »
-    // serait écrasée) ; les données se rafraîchissent au changement d'onglet et
-    // après chaque enregistrement.
+    // serait écrasée). Ensuite, chaque signal de Grist (modification de la
+    // table, par cet utilisateur ou un autre) déclenche la mise à jour en temps
+    // réel de l'onglet affiché (voir « MISE À JOUR EN TEMPS RÉEL »).
     //
     // grist.onRecords (et non onRecord) : il se déclenche dès que les données de
     // la table sont disponibles, même si ODJ est vide — contrairement à
     // onRecord, qui n'émet que s'il existe un enregistrement courant.
     grist.onRecords(async function () {
-        if (widgetInitialized || widgetInitializing) return;
+        if (widgetInitialized) {
+            scheduleLiveRefresh();
+            return;
+        }
+        if (widgetInitializing) return;
         widgetInitializing = true;
         try {
             if (!await loadAllTables()) return; // réessai au prochain événement
             initializeUI();
             attachEventListeners();
+            donneesNonAffichees = false;
             widgetInitialized = true;
             maybePromptFirstUse();
         } finally {
@@ -404,7 +410,13 @@ function maybePromptFirstUse() {
     openSettings(true);
 }
 
-async function loadAllTables() {
+/**
+ * Recharge ODJ, Agenda et la configuration des colonnes.
+ * @param {{silencieux?: boolean}} [options] silencieux : pas d'alerte en cas
+ *        d'échec (mise à jour en temps réel, qui réessaiera au signal suivant)
+ * @returns {Promise<boolean>} false si le chargement a échoué
+ */
+async function loadAllTables({ silencieux = false } = {}) {
     try {
         const docApi = grist.docApi;
 
@@ -433,12 +445,23 @@ async function loadAllTables() {
             Date: agendaTable.Date[index]
         }));
 
+        // Empreinte des données : la mise à jour en temps réel ne réaffiche
+        // rien si les données affichées sont déjà les dernières (écho de son
+        // propre enregistrement). Tout chargement qui apporte du nouveau rend
+        // l'affichage périmé, jusqu'à ce qu'un réaffichage le déclare à jour.
+        const signature = JSON.stringify([
+            tablesData.ODJ, tablesData.Agenda,
+            columnChoices.etats, columnChoices.porteurs, columnChoices.etatColors, etatRoles
+        ]);
+        if (signature !== tablesSignature) donneesNonAffichees = true;
+        tablesSignature = signature;
+
         // Effectifs seulement : la console ne doit pas exposer le contenu des dossiers.
         console.log(`Tables chargées : ${tablesData.ODJ.length} ligne(s) d'ODJ, ${tablesData.Agenda.length} date(s) d'agenda`);
         return true;
     } catch (error) {
         console.error('Erreur lors du chargement des tables:', error);
-        alert('Erreur lors du chargement des données. Vérifiez les noms des tables.');
+        if (!silencieux) alert('Erreur lors du chargement des données. Vérifiez les noms des tables.');
         return false;
     }
 }
@@ -1098,6 +1121,10 @@ function attachEventListeners() {
         tabModifier.addEventListener('input', handleModifyAutoSaveEvent);
     }
 
+    // Mise à jour en temps réel différée pendant une saisie : elle reprend dès
+    // que le focus quitte la zone d'édition (après mise à jour de activeElement).
+    document.addEventListener('focusout', () => setTimeout(reprendreLiveRefresh, 0));
+
     const btnPrintReunion = document.getElementById('btn-print-reunion');
     if (btnPrintReunion) {
         btnPrintReunion.addEventListener('click', printReunionResults);
@@ -1251,6 +1278,10 @@ async function refreshActiveTabData(targetTab) {
     } else if (targetTab === 'reunion') {
         refreshReunionView();
     }
+
+    // L'onglet vient d'être réaffiché avec des données fraîches.
+    donneesNonAffichees = false;
+    finLiveRefresh();
 }
 
 /** true si aucun dossier de l'onglet Saisir n'a été renseigné. */
@@ -1961,6 +1992,10 @@ function consultByDate() {
 function consultByDossier(dossierName) {
     const resultsDiv = document.getElementById('consult-results');
     if (!resultsDiv) return;
+
+    // Pour la mise à jour en temps réel : le champ de recherche a pu être
+    // retouché depuis, sans nouvelle consultation.
+    dernierDossierConsulte = dossierName;
 
     // Résoudre l'ID_Dossier à partir du nom saisi, puis inclure tous les records partageant cet ID
     const refRecord = tablesData.ODJ.find(odj => odj.Dossier === dossierName && odj.ID_Dossier);
@@ -3163,6 +3198,7 @@ function makeFieldsEditable(container) {
 
     container.querySelectorAll('table tbody tr').forEach(row => {
         const dossierData = tablesData.ODJ.find(d => d.id == row.dataset.dossierId);
+        if (dossierData) memoriserReference(row, dossierData);
 
         row.querySelectorAll('td[data-col]').forEach(td => {
             const col = td.dataset.col;
@@ -3311,57 +3347,250 @@ function reorderSelectOptions(select) {
 }
 
 // ----------------------------------------
+// Travail à plusieurs : ce qu'un enregistrement écrit (onglets Réunion et Modifier)
+//
+// Règle : on n'écrit que les cellules que l'utilisateur a modifiées depuis
+// l'affichage du tableau. Une cellule changée entre-temps par quelqu'un
+// d'autre, dans la même ligne ou dans une nouvelle version du dossier, est
+// conservée. Si l'utilisateur a modifié la même cellule, c'est un conflit :
+// on l'avertit et il choisit la valeur à garder (confirmerConflits).
+//
+// Pièges :
+//  - la référence est prise à l'affichage (memoriserReference, appelée par
+//    makeFieldsEditable), pas dans tablesData : la mise à jour en temps réel
+//    peut avoir rechargé tablesData entre-temps, et comparer la saisie aux
+//    données fraîches ferait passer les modifications des autres pour des
+//    modifications locales, donc les écraserait ;
+//  - à l'inverse, on recharge les tables juste avant d'écrire, pour confronter
+//    la saisie à l'état réel du document ;
+//  - le changement d'état compte comme une modification même s'il redonne
+//    l'état courant : à une réunion, il inscrit le dossier à l'ordre du jour.
+// ----------------------------------------
+
+// Ligne de tableau -> { record, latest, ids } : l'enregistrement affiché, la
+// dernière version du dossier et les lignes du dossier, tels qu'à l'affichage.
+const rowBaselines = new WeakMap();
+
+const CHAMPS_EDITABLES = {
+    Dossier: 'Intitulé',
+    Porteur_s_: 'Porteur(s)',
+    Actions_a_mettre_en_uvre_etapes: 'Actions',
+    Echeance: 'Échéance',
+    Date_de_la_reunion: 'Date de réunion',
+    Etat: 'État'
+};
+
+function normaliserChamp(col, value) {
+    if (col === 'Porteur_s_') return getDossierPorteurs({ Porteur_s_: value }).slice().sort().join('\n');
+    if (col === 'Echeance' || col === 'Date_de_la_reunion') return value ?? null;
+    return String(value ?? '').trim();
+}
+
+function champsEgaux(col, a, b) {
+    return normaliserChamp(col, a) === normaliserChamp(col, b);
+}
+
+/** Même dossier : même ID_Dossier, ou même nom pour les lignes sans identifiant. */
+function memeDossier(a, b) {
+    if (a.ID_Dossier || b.ID_Dossier) return (a.ID_Dossier || '') === (b.ID_Dossier || '');
+    return a.Dossier === b.Dossier;
+}
+
+function versionsDuDossier(record) {
+    return tablesData.ODJ.filter(r => memeDossier(r, record));
+}
+
+function derniereVersion(versions) {
+    return versions.reduce((best, r) => {
+        if (!best) return r;
+        const ecart = (r.Enregistrement || 0) - (best.Enregistrement || 0);
+        return ecart > 0 || (ecart === 0 && r.id > best.id) ? r : best;
+    }, null);
+}
+
+function memoriserReference(row, record) {
+    const versions = versionsDuDossier(record);
+    const copie = r => (r ? JSON.parse(JSON.stringify(r)) : null);
+    rowBaselines.set(row, {
+        record: copie(record),
+        latest: copie(derniereVersion(versions)),
+        ids: new Set(versions.map(r => r.id))
+    });
+}
+
+/**
+ * Valeurs saisies dans une ligne, colonne ODJ -> valeur, pour les seules
+ * colonnes présentes dans le tableau (Etat : le changement d'état demandé).
+ */
+function saisieDepuisLigne(row, edited) {
+    const saisie = {};
+    if (row.querySelector('[data-col="dossier"]')) saisie.Dossier = edited.nomCellule;
+    if (row.querySelector('[data-col="porteurs"] select')) saisie.Porteur_s_ = ['L', ...edited.porteurs];
+    if (row.querySelector('[data-col="actions"]')) saisie.Actions_a_mettre_en_uvre_etapes = edited.actions;
+    if (row.querySelector('[data-col="echeance"] input[type="date"]')) saisie.Echeance = edited.echeance;
+    if (row.querySelector('[data-col="date-reunion"] input[type="date"]')) saisie.Date_de_la_reunion = edited.dateReunion;
+    if (edited.changementEtat) saisie.Etat = edited.changementEtat;
+    return saisie;
+}
+
+/**
+ * Confronte la saisie d'une ligne à sa référence et aux données fraîches.
+ * @returns {{ref: object, actuel: (object|null), nouvellesVersions: object[],
+ *            modifies: string[], conflits: {col: string, distante: *}[],
+ *            fusion: object}}
+ *   modifies : colonnes modifiées par l'utilisateur ; fusion : valeur à
+ *   écrire pour chaque colonne (la sienne, sinon celle d'un autre, sinon
+ *   celle de l'affichage).
+ */
+function analyserLigne(row, saisie) {
+    const ref = rowBaselines.get(row);
+    const actuel = tablesData.ODJ.find(r => r.id === ref.record.id) || null;
+    const versions = versionsDuDossier(actuel || ref.record);
+    const derniere = derniereVersion(versions);
+
+    // Valeur changée par quelqu'un d'autre depuis l'affichage : dans la ligne
+    // affichée, sinon dans la dernière version du dossier.
+    const distante = col => {
+        if (actuel && !champsEgaux(col, actuel[col], ref.record[col])) return { valeur: actuel[col] };
+        if (derniere && ref.latest && !champsEgaux(col, derniere[col], ref.latest[col])) return { valeur: derniere[col] };
+        return null;
+    };
+
+    const analyse = {
+        ref,
+        actuel,
+        nouvellesVersions: versions.filter(r => !ref.ids.has(r.id)),
+        modifies: [],
+        conflits: [],
+        fusion: {}
+    };
+
+    for (const col of Object.keys(CHAMPS_EDITABLES)) {
+        const autre = distante(col);
+        const saisi = Object.prototype.hasOwnProperty.call(saisie, col);
+        const modifie = saisi && (col === 'Etat' || !champsEgaux(col, saisie[col], ref.record[col]));
+        if (modifie) {
+            analyse.modifies.push(col);
+            analyse.fusion[col] = saisie[col];
+            if (autre && !champsEgaux(col, autre.valeur, saisie[col])) {
+                analyse.conflits.push({ col, distante: autre.valeur });
+            }
+        } else {
+            analyse.fusion[col] = autre ? autre.valeur : ref.record[col];
+        }
+    }
+    return analyse;
+}
+
+/**
+ * Lit toutes les lignes affichées (données déjà rechargées) et répartit :
+ * lignes modifiées à écrire, dossiers à supprimer, dossiers supprimés par
+ * quelqu'un d'autre pendant la saisie (rien à écrire, l'utilisateur est prévenu).
+ */
+function analyserLignesAffichees(rows) {
+    const analyses = [];
+    const dossiersASupprimer = [];
+    const dossiersDisparus = [];
+
+    for (const row of rows) {
+        if (!rowBaselines.has(row)) continue;
+        const ref = rowBaselines.get(row);
+        const edited = readEditableRow(row, ref.record);
+        const actuel = tablesData.ODJ.find(r => r.id === ref.record.id);
+        const nom = edited.nomCellule || ref.record.Dossier || '(sans nom)';
+
+        if (edited.changementEtat === etatRoles.supprimer) {
+            if (actuel) dossiersASupprimer.push({ dossier: actuel, nom });
+            continue;
+        }
+
+        const analyse = analyserLigne(row, saisieDepuisLigne(row, edited));
+        if (analyse.modifies.length === 0) continue;
+        if (!analyse.actuel) {
+            dossiersDisparus.push(nom);
+            continue;
+        }
+        analyses.push(analyse);
+    }
+
+    return { analyses, dossiersASupprimer, dossiersDisparus };
+}
+
+function valeurLisible(col, value) {
+    if (col === 'Echeance' || col === 'Date_de_la_reunion') return formatDateShort(value) || '(vide)';
+    if (col === 'Porteur_s_') return getDossierPorteurs({ Porteur_s_: value }).join(', ') || '(aucun)';
+    const texte = String(value ?? '').replace(/\s+/g, ' ').trim();
+    if (!texte) return '(vide)';
+    return texte.length > 60 ? `${texte.slice(0, 59)}…` : texte;
+}
+
+/**
+ * Avertit si quelqu'un d'autre a modifié les mêmes cellules et demande quelle
+ * valeur garder. Sur « Annuler », les cellules en conflit gardent la valeur de
+ * l'autre personne ; les autres modifications sont enregistrées.
+ */
+function resoudreConflits(analyses) {
+    const lignes = [];
+    for (const a of analyses) {
+        for (const { col, distante } of a.conflits) {
+            const nom = a.fusion.Dossier || a.ref.record.Dossier || '(sans nom)';
+            lignes.push(`- ${nom} — ${CHAMPS_EDITABLES[col]} : `
+                + `vous « ${valeurLisible(col, a.fusion[col])} », `
+                + `l'autre personne « ${valeurLisible(col, distante)} »`);
+        }
+    }
+    if (lignes.length === 0) return;
+
+    const garderLesMiennes = confirm(
+        'Quelqu\'un d\'autre vient de modifier les mêmes informations que vous :\n\n'
+        + `${lignes.join('\n')}\n\n`
+        + 'OK : enregistrer vos valeurs (elles remplacent les siennes).\n'
+        + 'Annuler : garder ses valeurs ; vos autres modifications sont enregistrées.'
+    );
+    if (garderLesMiennes) return;
+
+    for (const a of analyses) {
+        for (const { col, distante } of a.conflits) {
+            a.fusion[col] = distante;
+            a.modifies = a.modifies.filter(c => c !== col);
+        }
+        a.conflits = [];
+    }
+}
+
+function signalerDossiersDisparus(noms) {
+    if (noms.length === 0) return;
+    alert(
+        'Ces dossiers ont été supprimés par quelqu\'un d\'autre pendant votre saisie ; '
+        + `vos modifications n'ont pas été enregistrées :\n\n${noms.map(n => `- ${n}`).join('\n')}`
+    );
+}
+
+/** Données d'une nouvelle version du dossier, à partir des valeurs fusionnées. */
+function donneesVersion(analyse, dateReunion) {
+    const f = analyse.fusion;
+    return {
+        Date_de_la_reunion: dateReunion,
+        Dossier: f.Dossier || analyse.actuel.Dossier,
+        ID_Dossier: analyse.actuel.ID_Dossier || '',
+        Porteur_s_: ['L', ...getDossierPorteurs({ Porteur_s_: f.Porteur_s_ })],
+        Actions_a_mettre_en_uvre_etapes: f.Actions_a_mettre_en_uvre_etapes || '',
+        Echeance: f.Echeance ?? null,
+        Etat: f.Etat || null,
+        Enregistrement: Date.now() / 1000
+    };
+}
+
+// ----------------------------------------
 // Enregistrement des modifications (onglet Modifier)
 //
 // Toute modification est écrite comme une NOUVELLE ligne ODJ datée
 // d'aujourd'hui (Enregistrement = maintenant), pour suivre l'évolution du
 // dossier même hors réunion. Une seule ligne par dossier et par jour : si une
 // ligne a déjà été créée aujourd'hui pour ce dossier à cette date de réunion,
-// elle est mise à jour (findTodayRecord).
+// elle est mise à jour (findTodayRecord), y compris si quelqu'un d'autre l'a
+// créée : la fusion garde ses valeurs dans les cellules non modifiées ici.
 // ----------------------------------------
-
-/** true si la ligne éditée diffère de l'enregistrement source. */
-function modifyRowHasChanges(dossier, v) {
-    if (v.changementEtat) return true;
-
-    if (v.nouveauDossier !== null && v.nouveauDossier !== (dossier.Dossier || '')) return true;
-
-    if ((v.actions || '').trim() !== (dossier.Actions_a_mettre_en_uvre_etapes || '').trim()) return true;
-
-    if ((v.echeance ?? null) !== (dossier.Echeance ?? null)) return true;
-
-    if ((v.dateReunion ?? null) !== (dossier.Date_de_la_reunion ?? null)) return true;
-
-    const orig = getDossierPorteurs(dossier).slice().sort();
-    const next = [...(v.porteurs || [])].sort();
-    if (orig.length !== next.length || orig.some((x, i) => x !== next[i])) return true;
-
-    return false;
-}
-
-/**
- * Actions Grist pour enregistrer l'état modifié d'un dossier : upsert de la
- * ligne du jour, à la date de réunion (éventuellement modifiée) de la ligne.
- */
-function buildModifyUpsertActions(dossier, v) {
-    const dateReunion = v.dateReunion ?? dossier.Date_de_la_reunion;
-    const existingToday = findTodayRecord(dossier, dateReunion);
-
-    const data = {
-        Date_de_la_reunion: dateReunion,
-        Dossier: v.nouveauDossier ?? dossier.Dossier,
-        ID_Dossier: dossier.ID_Dossier || '',
-        Porteur_s_: ['L', ...v.nouveauxPorteurs],
-        Actions_a_mettre_en_uvre_etapes: v.actions,
-        Echeance: v.nouvelleEcheance ?? null,
-        Etat: v.nouvelEtat || dossier.Etat || null,
-        Enregistrement: Date.now() / 1000
-    };
-
-    return existingToday
-        ? [['UpdateRecord', 'ODJ', existingToday.id, data]]
-        : [['AddRecord', 'ODJ', null, data]];
-}
 
 /** Toutes les <tr> éditables actuellement affichées dans l'onglet Modifier. */
 function getModifyResultRows() {
@@ -3371,93 +3600,35 @@ function getModifyResultRows() {
 }
 
 /**
- * Première passe : lit chaque ligne affichée, calcule les changements et
- * repère les dossiers marqués « Supprimer le dossier ».
- * @param {(dossier: object, edited: object) => (string|null)} resolveNom
- */
-function collectModifyRows(resolveNom) {
-    const rowsData = [];
-    const dossiersASupprimer = [];
-
-    for (const row of getModifyResultRows()) {
-        const dossierId = Number.parseInt(row.dataset.dossierId, 10);
-        const dossier = tablesData.ODJ.find(d => d.id === dossierId);
-        if (!dossier) continue;
-
-        const edited = readEditableRow(row, dossier);
-        const nouveauDossier = resolveNom(dossier, edited);
-        const v = {
-            dossier,
-            nouveauDossier,
-            nouveauxPorteurs: edited.porteurs,
-            actions: edited.actions,
-            nouvelleEcheance: edited.echeance,
-            dateReunion: edited.dateReunion,
-            nouvelEtat: edited.changementEtat
-        };
-        v.hasChanges = modifyRowHasChanges(dossier, {
-            nouveauDossier,
-            porteurs: edited.porteurs,
-            actions: edited.actions,
-            echeance: edited.echeance,
-            dateReunion: edited.dateReunion,
-            changementEtat: edited.changementEtat
-        });
-
-        rowsData.push(v);
-        if (edited.changementEtat === etatRoles.supprimer) {
-            dossiersASupprimer.push({ dossier, nom: nouveauDossier });
-        }
-    }
-
-    return { rowsData, dossiersASupprimer };
-}
-
-/**
- * Deuxième passe : applique les modifications (une seule action groupée).
- * @returns {Promise<boolean>} true si au moins une écriture a eu lieu
- */
-async function processModifyRows(rowsData, deletedIds) {
-    const actions = [];
-    for (const v of rowsData) {
-        if (v.nouvelEtat === etatRoles.supprimer) continue;
-        if (deletedIds.has(v.dossier.id)) continue;
-        if (!v.hasChanges) continue;
-        actions.push(...buildModifyUpsertActions(v.dossier, v));
-    }
-    if (actions.length === 0) return false;
-    await grist.docApi.applyUserActions(actions);
-    return true;
-}
-
-/**
- * Enchaînement commun à tous les modes : collecte -> suppression -> upsert.
+ * Enchaînement commun à tous les modes : rechargement -> suppressions ->
+ * conflits -> écriture des versions (une seule action groupée).
  * @returns {Promise<'saved'|'nochange'|'cancelled'>}
  */
-async function runModifySave(resolveNom) {
-    if (getModifyResultRows().length === 0) return 'nochange';
+async function runModifySave() {
+    const rows = getModifyResultRows();
+    if (!modifyContext.type || rows.length === 0) return 'nochange';
 
-    const { rowsData, dossiersASupprimer } = collectModifyRows(resolveNom);
+    if (!await loadAllTables()) throw new Error('Rechargement des tables impossible');
+    const { analyses, dossiersASupprimer, dossiersDisparus } = analyserLignesAffichees(rows);
 
     const { status, deletedIds } = await confirmAndDeleteDossiers(dossiersASupprimer);
     if (status === 'cancelled') return 'cancelled';
 
-    const wrote = await processModifyRows(rowsData, deletedIds);
-    return (wrote || status === 'deleted') ? 'saved' : 'nochange';
-}
+    resoudreConflits(analyses);
 
-/**
- * Exécute la sauvegarde correspondant au mode « Modifier » courant.
- * @returns {Promise<'saved'|'nochange'|'cancelled'>}
- */
-function runModifySaveByType() {
-    switch (modifyContext.type) {
-        case 'date': return saveModificationsByDate();
-        case 'dossier': return saveModificationsByDossier();
-        case 'porteur': return saveModificationsByPorteur();
-        case 'echeance': return saveModificationsByEcheance();
-        default: return Promise.resolve('nochange');
+    const actions = [];
+    for (const a of analyses) {
+        if (deletedIds.has(a.actuel.id) || a.modifies.length === 0) continue;
+        const data = donneesVersion(a, a.fusion.Date_de_la_reunion);
+        const existingToday = findTodayRecord(a.actuel, data.Date_de_la_reunion);
+        actions.push(existingToday
+            ? ['UpdateRecord', 'ODJ', existingToday.id, data]
+            : ['AddRecord', 'ODJ', null, data]);
     }
+    if (actions.length > 0) await grist.docApi.applyUserActions(actions);
+
+    signalerDossiersDisparus(dossiersDisparus);
+    return (actions.length > 0 || status === 'deleted') ? 'saved' : 'nochange';
 }
 
 function reopenModifyForm() {
@@ -3504,32 +3675,6 @@ function reopenModifyForm() {
             modifyByEcheance();
         }
     }
-}
-
-async function saveModificationsByDate() {
-    return runModifySave((dossier, edited) => edited.nomCellule);
-}
-
-async function saveModificationsByDossier() {
-    const dossierInput = document.getElementById('modify-dossier-input');
-    const dossierName = dossierInput ? dossierInput.value.trim() : '';
-    if (!dossierName) return 'nochange';
-    // Le nom n'est pas modifiable dans ce mode : on garde celui du dossier.
-    return runModifySave(dossier => dossier.Dossier);
-}
-
-async function saveModificationsByPorteur() {
-    const porteurSelect = document.getElementById('modify-porteur-select');
-    const dossierSelect = document.getElementById('modify-porteur-dossier-select');
-    if (!porteurSelect || !porteurSelect.value) return 'nochange';
-
-    const dossierName = dossierSelect ? dossierSelect.value : '';
-    const isAllDossiers = !dossierName;
-    return runModifySave(dossier => (isAllDossiers ? dossier.Dossier : dossierName));
-}
-
-async function saveModificationsByEcheance() {
-    return runModifySave((dossier, edited) => edited.nomCellule);
 }
 
 async function closeModifyForm() {
@@ -3796,16 +3941,18 @@ async function performModifyAutoSave() {
     modifyAutoSaveInFlight = true;
     showModifySaveStatus('saving');
     try {
-        const outcome = await runModifySaveByType();
+        const outcome = await runModifySave();
 
         if (outcome === 'cancelled') {
             // Suppression annulée : on rouvre le formulaire tel quel
             showModifySaveStatus('idle');
             reopenModifyForm();
+            donneesNonAffichees = false;
             return;
         }
         if (outcome === 'nochange') {
-            // Rien à écrire : pas de rechargement, pas de reconstruction du tableau
+            // Rien à écrire : pas de reconstruction du tableau (la mise à
+            // jour en temps réel s'en charge si d'autres ont modifié)
             showModifySaveStatus('idle');
             return;
         }
@@ -3820,12 +3967,14 @@ async function performModifyAutoSave() {
         }
         populateConsultSelectors();
         reopenModifyForm();
+        donneesNonAffichees = false;
         showModifySaveStatus('saved');
     } catch (error) {
         console.error('Erreur enregistrement automatique (Modifier) :', error);
         showModifySaveStatus('error');
     } finally {
         modifyAutoSaveInFlight = false;
+        reprendreLiveRefresh();
     }
 }
 
@@ -3924,6 +4073,7 @@ async function performReunionAutoSave() {
         await saveReunionModifications();
     } finally {
         reunionAutoSaveInFlight = false;
+        reprendreLiveRefresh();
     }
 }
 
@@ -3954,91 +4104,20 @@ function showReunionSaveStatus(state) {
     }
 }
 
+/**
+ * Enregistre les modifications de l'onglet Réunion. La ligne affichée est
+ * modifiée sur place, pour les seules cellules touchées ; un changement d'état
+ * crée en plus une version du dossier à la date de la réunion (une par jour,
+ * findTodayRecord). Fusion et conflits : voir « Travail à plusieurs ».
+ */
 async function saveReunionModifications() {
     try {
-        const tables = ['reunion-odj-table', 'reunion-echeance-table', 'reunion-expired-table'];
-        const updateActions = [];
-        const newDates = new Set(); // Pour collecter les nouvelles dates à ajouter à l'Agenda
-        const dossiersASupprimer = []; // Dossiers marqués « Supprimer le dossier »
+        const rows = REUNION_TABLE_IDS.flatMap(id =>
+            [...(document.getElementById(id)?.querySelectorAll('table tbody tr') || [])]
+        );
 
-        // Récupérer la date de réunion sélectionnée dans le sélecteur
-        const reunionDateSelect = document.getElementById('reunion-date-select');
-        const reunionDateValue = reunionDateSelect ? Number.parseFloat(reunionDateSelect.value) : null;
-
-        for (const tableId of tables) {
-            const container = document.getElementById(tableId);
-            if (!container || !container.querySelector('table')) continue;
-
-            const rows = container.querySelectorAll('table tbody tr');
-
-            for (const row of rows) {
-                const dossierId = Number.parseInt(row.dataset.dossierId);
-                const dossierData = tablesData.ODJ.find(d => d.id === dossierId);
-                if (!dossierData) continue;
-
-                // Lecture des valeurs éditées, repérage par data-col.
-                // La cellule "echeance" n'existe que pour reunion-odj-table et
-                // reunion-expired-table ; sinon readEditableRow retombe sur
-                // l'échéance d'origine du dossier.
-                const edited = readEditableRow(row, dossierData);
-                const nouveauDossier = edited.nomCellule ?? dossierData.Dossier;
-                const nouveauxPorteurs = edited.porteurs;
-                const actions = edited.actions;
-                const nouvelleEcheance = edited.echeance;
-                const nouvelleDateReunion = edited.dateReunion;
-                const nouvelEtat = edited.changementEtat;
-
-                if (nouvelEtat === etatRoles.supprimer) {
-                    // Collecté pour suppression groupée après confirmation (tout l'historique)
-                    dossiersASupprimer.push({ dossier: dossierData, nom: nouveauDossier || dossierData.Dossier });
-                    continue;
-                }
-
-                if (nouvelEtat) {
-                    // Ajouter une nouvelle ligne avec le nouvel état à la date de la réunion sélectionnée
-                    const dateChangement = (reunionDateValue && !Number.isNaN(reunionDateValue))
-                        ? reunionDateValue
-                        : Math.floor(Date.now() / 1000);
-
-                    // Collecter cette date pour l'ajouter à l'Agenda (sécurité OWASP)
-                    newDates.add(dateChangement);
-
-                    const existingToday = findTodayRecord(dossierData, dateChangement);
-                    if (existingToday) {
-                        updateActions.push(['UpdateRecord', 'ODJ', existingToday.id, {
-                            Date_de_la_reunion: dateChangement,
-                            Dossier: nouveauDossier || dossierData.Dossier,
-                            ID_Dossier: dossierData.ID_Dossier || '',
-                            Porteur_s_: ['L', ...nouveauxPorteurs],
-                            Actions_a_mettre_en_uvre_etapes: actions,
-                            Echeance: nouvelleEcheance,
-                            Etat: nouvelEtat,
-                            Enregistrement: Date.now() / 1000
-                        }]);
-                    } else {
-                        updateActions.push(['AddRecord', 'ODJ', null, {
-                            Date_de_la_reunion: dateChangement,
-                            Dossier: nouveauDossier || dossierData.Dossier,
-                            ID_Dossier: dossierData.ID_Dossier || '',
-                            Porteur_s_: ['L', ...nouveauxPorteurs],
-                            Actions_a_mettre_en_uvre_etapes: actions,
-                            Echeance: nouvelleEcheance,
-                            Etat: nouvelEtat,
-                            Enregistrement: Date.now() / 1000
-                        }]);
-                    }
-                }
-
-                // Toujours mettre à jour la ligne existante
-                updateActions.push(['UpdateRecord', 'ODJ', dossierId, {
-                    Date_de_la_reunion: nouvelleDateReunion,
-                    Dossier: nouveauDossier,
-                    Porteur_s_: ['L', ...nouveauxPorteurs],
-                    Actions_a_mettre_en_uvre_etapes: actions,
-                    Echeance: nouvelleEcheance
-                }]);
-            }
-        }
+        if (!await loadAllTables()) throw new Error('Rechargement des tables impossible');
+        const { analyses, dossiersASupprimer, dossiersDisparus } = analyserLignesAffichees(rows);
 
         // Suppression de dossiers : confirmation unique puis suppression de tout l'historique
         const { status: deletionStatus, deletedIds } = await confirmAndDeleteDossiers(dossiersASupprimer);
@@ -4046,18 +4125,58 @@ async function saveReunionModifications() {
             showReunionSaveStatus('idle');
             const selDate = document.getElementById('reunion-date-select');
             if (selDate && selDate.value) reunionDisplayData();
+            donneesNonAffichees = false;
             return;
         }
 
-        // Ne pas mettre à jour des lignes supprimées (marquées ou en cascade)
-        const actionsToApply = updateActions.filter(([actionType, , recordId]) =>
-            !(actionType === 'UpdateRecord' && deletedIds.has(recordId))
-        );
+        resoudreConflits(analyses);
 
-        // S'assurer que toutes les nouvelles dates existent dans l'Agenda avant d'appliquer les actions
-        for (const date of newDates) {
-            await ensureAgendaDateExists(date);
+        // Un changement d'état est daté de la réunion sélectionnée
+        const reunionDateSelect = document.getElementById('reunion-date-select');
+        const reunionDateValue = reunionDateSelect ? Number.parseFloat(reunionDateSelect.value) : null;
+        const dateChangement = (reunionDateValue && !Number.isNaN(reunionDateValue))
+            ? reunionDateValue
+            : Math.floor(Date.now() / 1000);
+
+        // Cellules à écrire par ligne d'ODJ (une ligne peut être visée deux fois)
+        const champsParLigne = new Map();
+        const ecrire = (id, champs) => champsParLigne.set(id, { ...(champsParLigne.get(id) || {}), ...champs });
+        const additions = [];
+        let etatChange = false;
+
+        for (const a of analyses) {
+            if (deletedIds.has(a.actuel.id)) continue;
+
+            if (a.modifies.includes('Etat')) {
+                etatChange = true;
+                const data = donneesVersion(a, dateChangement);
+                const existingToday = findTodayRecord(a.actuel, dateChangement);
+                if (existingToday) {
+                    ecrire(existingToday.id, data);
+                } else {
+                    additions.push(['AddRecord', 'ODJ', null, data]);
+                }
+            }
+
+            const champs = {};
+            a.modifies.filter(col => col !== 'Etat').forEach(col => { champs[col] = a.fusion[col]; });
+            if (Object.keys(champs).length === 0) continue;
+
+            ecrire(a.actuel.id, champs);
+            // Une version créée par quelqu'un d'autre depuis l'affichage (son
+            // changement d'état) masquerait la saisie : elle la reçoit aussi.
+            a.nouvellesVersions.forEach(v => ecrire(v.id, champs));
         }
+
+        const actionsToApply = [
+            ...additions,
+            ...[...champsParLigne]
+                .filter(([id]) => !deletedIds.has(id))
+                .map(([id, champs]) => ['UpdateRecord', 'ODJ', id, champs])
+        ];
+
+        // La date d'un changement d'état doit exister dans l'Agenda (sécurité OWASP)
+        if (etatChange) await ensureAgendaDateExists(dateChangement);
 
         // Appliquer toutes les modifications en une seule action
         if (actionsToApply.length > 0) {
@@ -4076,12 +4195,219 @@ async function saveReunionModifications() {
         // Rafraîchir l'affichage (conserve la date consultée ; les dossiers
         // supprimés disparaissent, plus besoin de recharger le widget).
         refreshReunionView();
+        donneesNonAffichees = false;
 
-        showReunionSaveStatus('saved');
+        signalerDossiersDisparus(dossiersDisparus);
+        showReunionSaveStatus(actionsToApply.length > 0 || deletionStatus === 'deleted' ? 'saved' : 'idle');
 
     } catch (error) {
         console.error('Erreur lors de la sauvegarde:', error);
         showReunionSaveStatus('error');
+    }
+}
+
+// ========================================
+// MISE À JOUR EN TEMPS RÉEL
+// ========================================
+// Grist signale au widget (onRecords) chaque modification de la table liée,
+// qu'elle vienne de cet utilisateur ou d'un autre. On recharge alors les
+// données et on réaffiche l'onglet actif en conservant les choix d'affichage :
+// date, porteur, filtres d'état, dossier consulté, défilement.
+//
+// Jamais pendant une saisie dans Réunion ou Modifier : reconstruire le tableau
+// effacerait ce qui est en cours de frappe. La mise à jour attend que le focus
+// quitte le tableau et que l'enregistrement automatique soit terminé ; un
+// message le signale (pas pendant son propre enregistrement, dont le signal
+// n'est que l'écho). L'onglet Saisir n'est jamais vidé : seules ses listes
+// sont mises à jour, et seulement si la saisie n'a pas commencé.
+//
+// Limite : seule la table liée au widget (ODJ) déclenche onRecords. Un
+// changement de l'Agenda ou des paramètres ⚙️, seul, n'apparaît qu'au signal
+// suivant ou au prochain chargement.
+
+let tablesSignature = '';
+let donneesNonAffichees = false;
+let dernierDossierConsulte = '';
+let liveRefreshTimer = null;
+let liveRefreshRunning = false;
+let liveRefreshRelance = false;
+let liveRefreshPending = false;
+
+function scheduleLiveRefresh() {
+    clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = setTimeout(() => {
+        liveRefreshTimer = null;
+        void runLiveRefresh();
+    }, 300);
+}
+
+function enregistrementEnCours() {
+    return reunionAutoSaveInFlight || modifyAutoSaveInFlight;
+}
+
+/** true si l'utilisateur est en train de modifier un tableau de Réunion ou de Modifier. */
+function saisieEnCours() {
+    if (reunionAutoSaveTimer !== null || modifyAutoSaveTimer !== null) return true;
+    const active = document.activeElement;
+    if (!active || active === document.body) return false;
+    return reunionResultsContains(active)
+        || Boolean(document.getElementById('modify-results')?.contains(active));
+}
+
+function differerLiveRefresh() {
+    liveRefreshPending = true;
+    // Pendant son propre enregistrement, le signal n'est que l'écho de
+    // celui-ci : pas de message, l'enregistrement réaffiche de lui-même.
+    if (saisieEnCours() && !enregistrementEnCours()) afficherAvisMiseAJour(true);
+}
+
+function finLiveRefresh() {
+    liveRefreshPending = false;
+    afficherAvisMiseAJour(false);
+}
+
+/** Relance une mise à jour différée, si la saisie est terminée. */
+function reprendreLiveRefresh() {
+    if (liveRefreshPending && !saisieEnCours() && !enregistrementEnCours()) {
+        scheduleLiveRefresh();
+    }
+}
+
+function afficherAvisMiseAJour(visible) {
+    const avis = document.getElementById('live-update-notice');
+    if (avis) avis.hidden = !visible;
+}
+
+async function runLiveRefresh() {
+    if (!widgetInitialized) return;
+    if (liveRefreshRunning) {
+        liveRefreshRelance = true;
+        return;
+    }
+    if (saisieEnCours() || enregistrementEnCours()) {
+        differerLiveRefresh();
+        return;
+    }
+
+    liveRefreshRunning = true;
+    try {
+        if (!await loadAllTables({ silencieux: true })) return;
+        if (!donneesNonAffichees) {
+            finLiveRefresh();
+            return;
+        }
+        // La saisie a pu commencer pendant le chargement
+        if (saisieEnCours() || enregistrementEnCours()) {
+            differerLiveRefresh();
+            return;
+        }
+        rafraichirOngletActif();
+        donneesNonAffichees = false;
+        finLiveRefresh();
+    } finally {
+        liveRefreshRunning = false;
+        if (liveRefreshRelance) {
+            liveRefreshRelance = false;
+            scheduleLiveRefresh();
+        }
+    }
+}
+
+// Listes repeuplées par populateConsultSelectors() : leur valeur est remise
+// après coup, si elle existe encore.
+const SELECTEURS_CONSERVES = [
+    'consult-date-select', 'consult-echeance-select', 'consult-porteur-select',
+    'modify-date-select', 'modify-echeance-select', 'modify-porteur-select'
+];
+
+function rafraichirOngletActif() {
+    const onglet = document.querySelector('.tab-button.active')?.dataset.tab;
+    const defilement = window.scrollY;
+
+    const valeurs = SELECTEURS_CONSERVES.map(id => [id, document.getElementById(id)?.value || '']);
+    const decoches = new Set(
+        [...document.querySelectorAll('input[name="filter-etat"]')].filter(cb => !cb.checked).map(cb => cb.value)
+    );
+    populateConsultSelectors();
+    for (const [id, valeur] of valeurs) {
+        const select = document.getElementById(id);
+        if (select && valeur && [...select.options].some(opt => opt.value === valeur)) select.value = valeur;
+    }
+    document.querySelectorAll('input[name="filter-etat"]').forEach(cb => {
+        if (decoches.has(cb.value)) cb.checked = false;
+    });
+
+    if (onglet === 'saisir') {
+        if (saisirFormIsPristine()) {
+            populatePorteurs();
+            populateEtats();
+        }
+        populateUpcomingMeetingsSelect();
+    } else if (onglet === 'reunion') {
+        refreshReunionView();
+    } else if (onglet === 'consulter') {
+        rafraichirConsultation();
+    } else if (onglet === 'modifier') {
+        rafraichirModification();
+    }
+
+    window.scrollTo(0, defilement);
+}
+
+/** Rejoue la consultation affichée (lecture seule) avec les données fraîches. */
+function rafraichirConsultation() {
+    const resultsDiv = document.getElementById('consult-results');
+    if (!resultsDiv || resultsDiv.innerHTML.trim() === '') return;
+
+    const type = document.querySelector('input[name="consult-type"]:checked')?.value;
+    if (type === 'dossier') {
+        if (dernierDossierConsulte) consultByDossier(dernierDossierConsulte);
+        return;
+    }
+
+    const parType = {
+        date: ['consult-date-select', consultByDate],
+        echeance: ['consult-echeance-select', consultByEcheance],
+        porteur: ['consult-porteur-select', consultByPorteur]
+    };
+    if (!parType[type]) return;
+    const [selectId, consulter] = parType[type];
+    if (document.getElementById(selectId)?.value) {
+        consulter();
+    } else {
+        // La date ou le porteur consulté n'existe plus
+        resultsDiv.innerHTML = '';
+        togglePrintButton();
+    }
+}
+
+/** Réaffiche le formulaire de l'onglet Modifier (aucune saisie en cours). */
+function rafraichirModification() {
+    switch (modifyContext.type) {
+        case 'date':
+            modifyByDate();
+            break;
+        case 'echeance':
+            modifyByEcheance();
+            break;
+        case 'dossier':
+            modifyByDossier(modifyContext.value);
+            break;
+        case 'porteur': {
+            if (!document.getElementById('modify-porteur-select')?.value) {
+                hideModifyResults();
+                break;
+            }
+            // Filtres d'état et case « échus » intacts : ils ne sont pas repeuplés ici.
+            if (document.getElementById('modify-porteur-dossier-select')?.value) {
+                modifyByPorteurDossier();
+            } else {
+                modifyByPorteurAllDossiers();
+            }
+            break;
+        }
+        default:
+            break;
     }
 }
 
