@@ -368,6 +368,8 @@ let widgetInitialized = false;
 let widgetInitializing = false;
 
 function initWidget() {
+    // full : lecture de Agenda, ODJ et des tables _grist_* par fetchTable,
+    // écriture par applyUserActions (docApi exige full).
     grist.ready({
         requiredAccess: 'full'
     });

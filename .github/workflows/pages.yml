@@ -33,9 +33,15 @@ jobs:
           VERSION="$(git log -1 --format=%cd --date=format-local:'%d/%m/%Y %H:%M') ($(git rev-parse --short=7 HEAD))"
           sed -i "s|__VERSION_WIDGET__|$VERSION|" filigrane.js
           echo "Version publiée : $VERSION"
+      # Liste explicite : seuls les fichiers des deux pages sont publiés (ni
+      # LICENSE, ni .github). Un fichier ajouté au widget doit figurer ici.
+      - name: Fichiers publiés
+        run: |
+          mkdir _site
+          cp tableauDeBord.html tableauDeBord.js tableauDeBord.css agenda.html agenda.js agenda.css filigrane.js _site/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
       - id: deploiement
         uses: actions/deploy-pages@v4

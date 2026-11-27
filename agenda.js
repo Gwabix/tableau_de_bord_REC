@@ -1,3 +1,5 @@
+// full : lecture de Agenda et ODJ par fetchTable, écriture par
+// applyUserActions (docApi exige full).
 grist.ready({ requiredAccess: 'full' });
 
 const months = [
