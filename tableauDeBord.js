@@ -2640,14 +2640,132 @@ function appliquerLargeurMinTableau(table) {
 }
 
 /**
- * Applique appliquerLargeurMinTableau à chaque tableau ajouté au document,
- * quelle que soit la façon dont il est créé (DOM ou innerHTML).
+ * Barre de défilement horizontale collée en bas de l'écran.
+ * La barre native d'un .table-container est au pied du tableau : sur un long
+ * tableau, elle est hors de vue. On la masque et on la remplace par une barre
+ * dessinée, placée juste sous le conteneur, en position sticky (bottom: 0) :
+ * elle reste en bas de l'écran tant que le bas du tableau n'est pas visible,
+ * puis reprend sa place sous le tableau. Elle pilote le scrollLeft du conteneur
+ * et suit ses défilements (pavé tactile, Maj + molette).
+ * L'enveloppe .table-defilement borne le sticky à son propre tableau (sinon la
+ * barre d'un tableau resterait collée en parcourant le suivant).
+ * Sans ResizeObserver (jsdom), la barre native reste en place.
+ */
+const defilementsHorizontaux = new WeakMap();
+
+function equiperDefilementHorizontal(conteneur) {
+    if (typeof ResizeObserver === 'undefined') return;
+    let etat = defilementsHorizontaux.get(conteneur);
+    if (!etat) {
+        const enveloppe = document.createElement('div');
+        enveloppe.className = 'table-defilement';
+        // Barre dessinée (piste + poignée) et non barre native : les barres
+        // natives « superposées » (Firefox sous Windows 11, Chrome selon les
+        // réglages) restent fines et disparaissent après quelques secondes.
+        const barre = document.createElement('div');
+        barre.className = 'defilement-horizontal';
+        barre.setAttribute('aria-hidden', 'true');
+        barre.hidden = true;
+        const piste = document.createElement('div');
+        piste.className = 'defilement-piste';
+        const poignee = document.createElement('div');
+        poignee.className = 'defilement-poignee';
+        piste.appendChild(poignee);
+        barre.appendChild(piste);
+
+        // Dimensions de la poignée : largeur proportionnelle à la part visible
+        // du tableau, course = place restante dans la piste.
+        const mesurer = () => {
+            const total = conteneur.scrollWidth;
+            const visible = conteneur.clientWidth;
+            const largeurPiste = piste.clientWidth;
+            const largeurPoignee = Math.min(largeurPiste, Math.max(40, Math.round(largeurPiste * visible / total)));
+            return { maxDefilement: Math.max(0, total - visible), largeurPoignee, course: largeurPiste - largeurPoignee };
+        };
+        const actualiser = () => {
+            barre.hidden = conteneur.scrollWidth <= conteneur.clientWidth + 1;
+            if (barre.hidden) return;
+            const { maxDefilement, largeurPoignee, course } = mesurer();
+            const position = maxDefilement > 0 ? conteneur.scrollLeft / maxDefilement * course : 0;
+            poignee.style.width = `${largeurPoignee}px`;
+            poignee.style.transform = `translateX(${Math.round(position)}px)`;
+        };
+        conteneur.addEventListener('scroll', actualiser, { passive: true });
+
+        // Glisser la poignée.
+        poignee.addEventListener('pointerdown', e => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            const { maxDefilement, course } = mesurer();
+            if (course <= 0) return;
+            const departX = e.clientX;
+            const departDefilement = conteneur.scrollLeft;
+            // Fin du glissement : pointerup peut ne jamais arriver (bouton
+            // relâché hors du cadre du widget, capture perdue). On termine donc
+            // aussi sur lostpointercapture, et dès qu'un mouvement arrive
+            // sans bouton enfoncé ; sinon le glissement resterait actif.
+            const deplacer = ev => {
+                if ((ev.buttons & 1) === 0) {
+                    terminer();
+                    return;
+                }
+                conteneur.scrollLeft = departDefilement + (ev.clientX - departX) * maxDefilement / course;
+            };
+            const evenementsFin = ['pointerup', 'pointercancel', 'lostpointercapture'];
+            const terminer = () => {
+                document.documentElement.classList.remove('defilement-en-cours');
+                poignee.removeEventListener('pointermove', deplacer);
+                evenementsFin.forEach(type => poignee.removeEventListener(type, terminer));
+                if (poignee.hasPointerCapture(e.pointerId)) poignee.releasePointerCapture(e.pointerId);
+            };
+            poignee.setPointerCapture(e.pointerId);
+            document.documentElement.classList.add('defilement-en-cours');
+            poignee.addEventListener('pointermove', deplacer);
+            evenementsFin.forEach(type => poignee.addEventListener(type, terminer));
+        });
+
+        // Clic dans la piste, hors de la poignée : avancer d'une largeur visible.
+        piste.addEventListener('pointerdown', e => {
+            if (e.button !== 0 || e.target !== piste) return;
+            const sens = e.clientX < poignee.getBoundingClientRect().left ? -1 : 1;
+            conteneur.scrollBy({ left: sens * conteneur.clientWidth * 0.9, behavior: 'smooth' });
+        });
+
+        // Molette au-dessus de la barre : défilement horizontal.
+        barre.addEventListener('wheel', e => {
+            const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+            if (!delta) return;
+            e.preventDefault();
+            conteneur.scrollLeft += delta;
+        }, { passive: false });
+
+        etat = { actualiser, observateur: new ResizeObserver(actualiser) };
+        defilementsHorizontaux.set(conteneur, etat);
+
+        conteneur.before(enveloppe);
+        enveloppe.append(conteneur, barre);
+        etat.observateur.observe(conteneur);
+        etat.observateur.observe(piste);
+    }
+    // Un tableau remplacé (innerHTML du conteneur) doit être suivi lui aussi.
+    conteneur.querySelectorAll(':scope > table').forEach(t => etat.observateur.observe(t));
+    etat.actualiser();
+}
+
+/**
+ * Applique appliquerLargeurMinTableau et equiperDefilementHorizontal à chaque
+ * tableau ajouté au document, quelle que soit la façon dont il est créé.
  */
 function surveillerLargeurMinTableaux() {
+    const preparer = table => {
+        appliquerLargeurMinTableau(table);
+        const conteneur = table.closest('.table-container');
+        if (conteneur) equiperDefilementHorizontal(conteneur);
+    };
     const traiter = racine => {
         if (racine.nodeType !== Node.ELEMENT_NODE) return;
-        if (racine.matches('table')) appliquerLargeurMinTableau(racine);
-        racine.querySelectorAll('table').forEach(appliquerLargeurMinTableau);
+        if (racine.matches('table')) preparer(racine);
+        racine.querySelectorAll('table').forEach(preparer);
     };
     new MutationObserver(mutations => {
         mutations.forEach(m => m.addedNodes.forEach(traiter));

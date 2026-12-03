@@ -523,6 +523,67 @@ body {
     border-radius: 5px;
 }
 
+/* Barre de défilement horizontale collée en bas de l'écran
+   (equiperDefilementHorizontal) : la barre native du conteneur est masquée,
+   une barre dessinée (piste + poignée), épaisse et toujours visible, la
+   remplace. */
+.table-defilement > .table-container {
+    scrollbar-width: none;
+}
+
+.table-defilement > .table-container::-webkit-scrollbar {
+    display: none;
+}
+
+.defilement-horizontal {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    padding: 4px 0;
+    background-color: #ffffff;
+    border-top: 1px solid #b8cccc;
+    box-shadow: 0 -2px 6px rgba(0, 0, 0, 0.12);
+}
+
+.defilement-horizontal[hidden] {
+    display: none;
+}
+
+.defilement-piste {
+    position: relative;
+    height: 10px;
+    border-radius: 9px;
+    background-color: #dbe7e7;
+}
+
+/* Pas de curseur « main » (grab / grabbing), comme une barre native : dans le
+   cadre du widget, le navigateur ne rafraîchissait pas le curseur après le
+   relâchement, et la main fermée restait affichée. */
+.defilement-poignee {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    border-radius: 9px;
+    background-color: #1f5656;
+    touch-action: none;
+}
+
+.defilement-poignee:hover {
+    background-color: #174040;
+}
+
+/* Pendant le glissement, sur toute la page : le pointeur sort souvent de la
+   poignée (vers le haut ou le bas) sans que le glissement s'arrête. */
+.defilement-en-cours .defilement-poignee {
+    background-color: #102e2e;
+}
+
+.defilement-en-cours,
+.defilement-en-cours * {
+    user-select: none;
+}
+
 table {
     width: 100%;
     border-collapse: collapse;
@@ -719,7 +780,8 @@ tr:hover {
     .form-group,
     .button-group,
     #consult-print-button-container,
-    #reunion-print-button-container {
+    #reunion-print-button-container,
+    .defilement-horizontal {
         display: none !important;
     }
 
