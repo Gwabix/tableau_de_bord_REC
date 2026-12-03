@@ -560,6 +560,12 @@ td:nth-child(3) {
     white-space: pre-wrap;
 }
 
+/* Sans effet direct en table-layout: fixed : le JS (appliquerLargeurMinTableau)
+   lit cette valeur sur l'en-tête et en déduit le min-width du tableau. */
+th:nth-child(3) {
+    min-width: 170px;
+}
+
 /* Colonnes repérées par data-col (tableaux Modifier / Réunion) */
 th[data-col="porteurs"], td[data-col="porteurs"],
 th[data-col="dossier"], td[data-col="dossier"],
@@ -723,6 +729,9 @@ tr:hover {
 
     table {
         page-break-inside: auto;
+        /* Le min-width posé par le JS déborderait de la page (rien ne défile
+           sur papier) : à l'impression, la colonne Actions se resserre. */
+        min-width: 0 !important;
     }
 
     tr {

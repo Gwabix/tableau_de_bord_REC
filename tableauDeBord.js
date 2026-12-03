@@ -2611,6 +2611,51 @@ function tagConsultTableColumns(table) {
 }
 
 /**
+ * Largeur minimale d'un tableau (table-layout: fixed).
+ * En mode fixe, le navigateur ignore min-width sur les cellules : la colonne
+ * « auto » reçoit seulement l'espace restant, parfois presque rien. Le tableau,
+ * lui, respecte son propre min-width : on le fixe à la somme des largeurs des
+ * en-têtes, en comptant pour une colonne dotée d'un min-width (CSS) ce minimum
+ * et non sa largeur du moment. Trop étroit, .table-container défile alors.
+ * Seul le CSS décrit les largeurs ; ce calcul ne fait que les additionner.
+ * Les valeurs calculées (getComputedStyle) suffisent : pas besoin que le
+ * tableau soit affiché (onglet masqué, mise à jour en temps réel).
+ */
+function appliquerLargeurMinTableau(table) {
+    const enTetes = [...table.querySelectorAll(':scope > thead > tr:first-child > th')];
+    let total = 0;
+    let colonneBornee = false;
+    enTetes.forEach(th => {
+        const style = getComputedStyle(th);
+        const minimum = parseFloat(style.minWidth) || 0;
+        if (minimum > 0) {
+            colonneBornee = true;
+            total += minimum;
+        } else {
+            // « auto » (tableau non affiché) compte pour 0.
+            total += parseFloat(style.width) || 0;
+        }
+    });
+    table.style.minWidth = colonneBornee ? `${Math.ceil(total)}px` : '';
+}
+
+/**
+ * Applique appliquerLargeurMinTableau à chaque tableau ajouté au document,
+ * quelle que soit la façon dont il est créé (DOM ou innerHTML).
+ */
+function surveillerLargeurMinTableaux() {
+    const traiter = racine => {
+        if (racine.nodeType !== Node.ELEMENT_NODE) return;
+        if (racine.matches('table')) appliquerLargeurMinTableau(racine);
+        racine.querySelectorAll('table').forEach(appliquerLargeurMinTableau);
+    };
+    new MutationObserver(mutations => {
+        mutations.forEach(m => m.addedNodes.forEach(traiter));
+    }).observe(document.body, { childList: true, subtree: true });
+    traiter(document.body);
+}
+
+/**
  * Génère le HTML d'une cellule selon sa clé de colonne.
  */
 function buildDossierCell(dossier, col) {
@@ -4821,6 +4866,7 @@ async function saveSettings() {
 // ========================================
 
 if (typeof grist !== 'undefined') {
+    surveillerLargeurMinTableaux();
     initWidget();
 } else {
     console.error('Grist API non disponible');
