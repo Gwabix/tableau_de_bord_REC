@@ -455,7 +455,10 @@ async function loadAllTables({ silencieux = false } = {}) {
             tablesData.ODJ, tablesData.Agenda,
             columnChoices.etats, columnChoices.porteurs, columnChoices.etatColors, etatRoles
         ]);
-        if (signature !== tablesSignature) donneesNonAffichees = true;
+        if (signature !== tablesSignature) {
+            donneesNonAffichees = true;
+            retardPropre = false;
+        }
         tablesSignature = signature;
 
         // Effectifs seulement : la console ne doit pas exposer le contenu des dossiers.
@@ -3532,8 +3535,10 @@ function reorderSelectOptions(select) {
 //    l'état courant : à une réunion, il inscrit le dossier à l'ordre du jour.
 // ----------------------------------------
 
-// Ligne de tableau -> { record, latest, ids } : l'enregistrement affiché, la
-// dernière version du dossier et les lignes du dossier, tels qu'à l'affichage.
+// Ligne de tableau -> { affiche, record, latest, ids } : les valeurs montrées
+// dans les cellules, l'enregistrement affiché, la dernière version du dossier et
+// les lignes du dossier, tels qu'à l'affichage. `affiche` et `record` ne
+// diffèrent qu'après un enregistrement sans réaffichage (absorberEnregistrement).
 const rowBaselines = new WeakMap();
 
 const CHAMPS_EDITABLES = {
@@ -3577,6 +3582,7 @@ function memoriserReference(row, record) {
     const versions = versionsDuDossier(record);
     const copie = r => (r ? JSON.parse(JSON.stringify(r)) : null);
     rowBaselines.set(row, {
+        affiche: copie(record),
         record: copie(record),
         latest: copie(derniereVersion(versions)),
         ids: new Set(versions.map(r => r.id))
@@ -3601,9 +3607,10 @@ function saisieDepuisLigne(row, edited) {
 /**
  * Confronte la saisie d'une ligne à sa référence et aux données fraîches.
  * @returns {{ref: object, actuel: (object|null), nouvellesVersions: object[],
- *            modifies: string[], conflits: {col: string, distante: *}[],
- *            fusion: object}}
- *   modifies : colonnes modifiées par l'utilisateur ; fusion : valeur à
+ *            modifies: string[], distants: string[],
+ *            conflits: {col: string, distante: *}[], fusion: object}}
+ *   modifies : colonnes modifiées par l'utilisateur ; distants : colonnes
+ *   modifiées par quelqu'un d'autre ; fusion : valeur à
  *   écrire pour chaque colonne (la sienne, sinon celle d'un autre, sinon
  *   celle de l'affichage).
  */
@@ -3626,6 +3633,7 @@ function analyserLigne(row, saisie) {
         actuel,
         nouvellesVersions: versions.filter(r => !ref.ids.has(r.id)),
         modifies: [],
+        distants: [],
         conflits: [],
         fusion: {}
     };
@@ -3633,7 +3641,8 @@ function analyserLigne(row, saisie) {
     for (const col of Object.keys(CHAMPS_EDITABLES)) {
         const autre = distante(col);
         const saisi = Object.prototype.hasOwnProperty.call(saisie, col);
-        const modifie = saisi && (col === 'Etat' || !champsEgaux(col, saisie[col], ref.record[col]));
+        const modifie = saisi && (col === 'Etat' || !champsEgaux(col, saisie[col], ref.affiche[col]));
+        if (autre) analyse.distants.push(col);
         if (modifie) {
             analyse.modifies.push(col);
             analyse.fusion[col] = saisie[col];
@@ -3641,7 +3650,7 @@ function analyserLigne(row, saisie) {
                 analyse.conflits.push({ col, distante: autre.valeur });
             }
         } else {
-            analyse.fusion[col] = autre ? autre.valeur : ref.record[col];
+            analyse.fusion[col] = autre ? autre.valeur : ref.affiche[col];
         }
     }
     return analyse;
@@ -3660,7 +3669,7 @@ function analyserLignesAffichees(rows) {
     for (const row of rows) {
         if (!rowBaselines.has(row)) continue;
         const ref = rowBaselines.get(row);
-        const edited = readEditableRow(row, ref.record);
+        const edited = readEditableRow(row, ref.affiche);
         const actuel = tablesData.ODJ.find(r => r.id === ref.record.id);
         const nom = edited.nomCellule || ref.record.Dossier || '(sans nom)';
 
@@ -3679,6 +3688,57 @@ function analyserLignesAffichees(rows) {
     }
 
     return { analyses, dossiersASupprimer, dossiersDisparus };
+}
+
+/** true si une cellule de la ligne diffère de sa valeur affichée ou déjà enregistrée. */
+function ligneModifiee(row) {
+    const ref = row && rowBaselines.get(row);
+    if (!ref) return false;
+    const saisie = saisieDepuisLigne(row, readEditableRow(row, ref.affiche));
+    return Object.keys(saisie).some(col => col === 'Etat' || !champsEgaux(col, saisie[col], ref.affiche[col]));
+}
+
+/**
+ * Après un enregistrement sans réaffichage : la saisie écrite devient la
+ * référence de la ligne. Les valeurs changées par quelqu'un d'autre n'y
+ * entrent pas, car elles ne sont pas encore à l'écran : la prochaine analyse
+ * doit continuer à les voir comme siennes.
+ */
+function absorberEnregistrement({ ref, fusion, modifies, distants }) {
+    const actuel = tablesData.ODJ.find(r => r.id === ref.record.id);
+    const derniere = derniereVersion(versionsDuDossier(actuel));
+
+    for (const col of Object.keys(CHAMPS_EDITABLES)) {
+        if (modifies.includes(col)) {
+            ref.affiche[col] = fusion[col];
+        } else if (distants.includes(col)) {
+            continue;
+        }
+        if (champsEgaux(col, actuel[col], fusion[col])) ref.record[col] = actuel[col];
+        if (ref.latest && champsEgaux(col, derniere[col], fusion[col])) ref.latest[col] = derniere[col];
+    }
+}
+
+/**
+ * Après une écriture (données rechargées) : si l'utilisateur est encore dans le
+ * tableau, par exemple passé à la cellule suivante par Tab, garde l'affichage
+ * pour ne perdre ni le focus ni la frappe. Le réaffichage est alors remis à la
+ * sortie du tableau. Impossible si l'écriture change les lignes elles-mêmes.
+ * @param {object[]} analyses lignes écrites
+ * @param {boolean} autrui quelqu'un d'autre a aussi modifié les données
+ * @returns {boolean} false : l'appelant doit réafficher
+ */
+function conserverAffichage(analyses, autrui) {
+    if (!saisieEnCours()) return false;
+    const ids = new Set(tablesData.ODJ.map(r => r.id));
+    if (analyses.some(a => a.modifies.includes('Etat') || !ids.has(a.ref.record.id))) return false;
+
+    analyses.forEach(absorberEnregistrement);
+    donneesNonAffichees = true;
+    retardPropre = !autrui;
+    liveRefreshPending = true;
+    afficherAvisMiseAJour(autrui);
+    return true;
 }
 
 function valeurLisible(col, value) {
@@ -3767,18 +3827,25 @@ function getModifyResultRows() {
 /**
  * Enchaînement commun à tous les modes : rechargement -> suppressions ->
  * conflits -> écriture des versions (une seule action groupée).
- * @returns {Promise<'saved'|'nochange'|'cancelled'>}
+ * @returns {Promise<{outcome: ('saved'|'nochange'|'cancelled'), analyses: object[],
+ *                    autrui: boolean, reafficher: boolean}>}
+ *   reafficher : le tableau doit être reconstruit même si la saisie continue.
  */
 async function runModifySave() {
     const rows = getModifyResultRows();
-    if (!modifyContext.type || rows.length === 0) return 'nochange';
+    const resultat = { outcome: 'nochange', analyses: [], autrui: false, reafficher: false };
+    if (!modifyContext.type || rows.length === 0) return resultat;
 
     if (!await loadAllTables()) throw new Error('Rechargement des tables impossible');
+    resultat.autrui = modificationsDAutrui();
     const { analyses, dossiersASupprimer, dossiersDisparus } = analyserLignesAffichees(rows);
 
     const { status, deletedIds } = await confirmAndDeleteDossiers(dossiersASupprimer);
-    if (status === 'cancelled') return 'cancelled';
+    if (status === 'cancelled') return { ...resultat, outcome: 'cancelled' };
 
+    resultat.analyses = analyses;
+    resultat.reafficher = status === 'deleted' || dossiersDisparus.length > 0
+        || analyses.some(a => a.conflits.length > 0);
     resoudreConflits(analyses);
 
     const actions = [];
@@ -3793,7 +3860,8 @@ async function runModifySave() {
     if (actions.length > 0) await grist.docApi.applyUserActions(actions);
 
     signalerDossiersDisparus(dossiersDisparus);
-    return (actions.length > 0 || status === 'deleted') ? 'saved' : 'nochange';
+    if (actions.length > 0 || status === 'deleted') resultat.outcome = 'saved';
+    return resultat;
 }
 
 function reopenModifyForm() {
@@ -4054,13 +4122,13 @@ function handleModifyAutoSaveEvent(e) {
         return;
     }
 
-    // focusout : uniquement les cellules contenteditable, et seulement quand le
-    // focus a réellement quitté la zone d'édition (pas un simple passage de
-    // cellule à cellule).
+    // focusout : uniquement les cellules contenteditable (les autres passent
+    // par change), quand le focus quitte la zone d'édition, ou dès le passage
+    // à une autre cellule (Tab, clic) si la ligne a été modifiée.
     if (e.type === 'focusout') {
         if (e.target.contentEditable !== 'true') return;
         setTimeout(() => {
-            if (!modifyResults.contains(document.activeElement)) {
+            if (!modifyResults.contains(document.activeElement) || ligneModifiee(e.target.closest('tr'))) {
                 scheduleModifyAutoSave();
             }
         }, 0);
@@ -4071,6 +4139,11 @@ function scheduleModifyAutoSave() {
     clearTimeout(modifyAutoSaveTimer);
     modifyAutoSaveTimer = setTimeout(() => {
         modifyAutoSaveTimer = null;
+        // Un enregistrement est déjà en cours : celui-ci attend son tour
+        if (modifyAutoSaveInFlight) {
+            scheduleModifyAutoSave();
+            return;
+        }
         void performModifyAutoSave();
     }, 800);
 }
@@ -4080,6 +4153,8 @@ function scheduleModifyAutoSave() {
  * d'onglet, de mode, fermeture de la vue).
  */
 async function flushModifyAutoSave() {
+    if (modifyAutoSaveTimer === null) return;
+    while (modifyAutoSaveInFlight) await new Promise(resolve => setTimeout(resolve, 50));
     if (modifyAutoSaveTimer === null) return;
     clearTimeout(modifyAutoSaveTimer);
     modifyAutoSaveTimer = null;
@@ -4106,7 +4181,7 @@ async function performModifyAutoSave() {
     modifyAutoSaveInFlight = true;
     showModifySaveStatus('saving');
     try {
-        const outcome = await runModifySave();
+        const { outcome, analyses, autrui, reafficher } = await runModifySave();
 
         if (outcome === 'cancelled') {
             // Suppression annulée : on rouvre le formulaire tel quel
@@ -4130,9 +4205,11 @@ async function performModifyAutoSave() {
         if (await removeNoOpLatestRecords()) {
             await loadAllTables();
         }
-        populateConsultSelectors();
-        reopenModifyForm();
-        donneesNonAffichees = false;
+        if (reafficher || !conserverAffichage(analyses, autrui)) {
+            populateConsultSelectors();
+            reopenModifyForm();
+            donneesNonAffichees = false;
+        }
         showModifySaveStatus('saved');
     } catch (error) {
         console.error('Erreur enregistrement automatique (Modifier) :', error);
@@ -4196,12 +4273,13 @@ function handleReunionAutoSaveEvent(e) {
         return;
     }
 
-    // focusout : cellules contenteditable, uniquement quand le focus a
-    // réellement quitté la zone d'édition (pas un passage de cellule à cellule).
+    // focusout : cellules contenteditable, quand le focus quitte la zone
+    // d'édition, ou dès le passage à une autre cellule (Tab, clic) si la ligne
+    // a été modifiée.
     if (e.type === 'focusout') {
         if (e.target.contentEditable !== 'true') return;
         setTimeout(() => {
-            if (!reunionResultsContains(document.activeElement)) {
+            if (!reunionResultsContains(document.activeElement) || ligneModifiee(e.target.closest('tr'))) {
                 scheduleReunionAutoSave();
             }
         }, 0);
@@ -4212,12 +4290,19 @@ function scheduleReunionAutoSave() {
     clearTimeout(reunionAutoSaveTimer);
     reunionAutoSaveTimer = setTimeout(() => {
         reunionAutoSaveTimer = null;
+        // Un enregistrement est déjà en cours : celui-ci attend son tour
+        if (reunionAutoSaveInFlight) {
+            scheduleReunionAutoSave();
+            return;
+        }
         void performReunionAutoSave();
     }, 800);
 }
 
 /** Force l'exécution d'un enregistrement Réunion en attente (changement d'onglet). */
 async function flushReunionAutoSave() {
+    if (reunionAutoSaveTimer === null) return;
+    while (reunionAutoSaveInFlight) await new Promise(resolve => setTimeout(resolve, 50));
     if (reunionAutoSaveTimer === null) return;
     clearTimeout(reunionAutoSaveTimer);
     reunionAutoSaveTimer = null;
@@ -4282,6 +4367,7 @@ async function saveReunionModifications() {
         );
 
         if (!await loadAllTables()) throw new Error('Rechargement des tables impossible');
+        const autrui = modificationsDAutrui();
         const { analyses, dossiersASupprimer, dossiersDisparus } = analyserLignesAffichees(rows);
 
         // Suppression de dossiers : confirmation unique puis suppression de tout l'historique
@@ -4294,6 +4380,8 @@ async function saveReunionModifications() {
             return;
         }
 
+        const reafficher = deletionStatus === 'deleted' || dossiersDisparus.length > 0
+            || analyses.some(a => a.conflits.length > 0);
         resoudreConflits(analyses);
 
         // Un changement d'état est daté de la réunion sélectionnée
@@ -4355,12 +4443,14 @@ async function saveReunionModifications() {
         if (await removeNoOpLatestRecords()) {
             await loadAllTables();
         }
-        populateConsultSelectors();
 
         // Rafraîchir l'affichage (conserve la date consultée ; les dossiers
         // supprimés disparaissent, plus besoin de recharger le widget).
-        refreshReunionView();
-        donneesNonAffichees = false;
+        if (reafficher || !conserverAffichage(analyses, autrui)) {
+            populateConsultSelectors();
+            refreshReunionView();
+            donneesNonAffichees = false;
+        }
 
         signalerDossiersDisparus(dossiersDisparus);
         showReunionSaveStatus(actionsToApply.length > 0 || deletionStatus === 'deleted' ? 'saved' : 'idle');
@@ -4392,6 +4482,9 @@ async function saveReunionModifications() {
 
 let tablesSignature = '';
 let donneesNonAffichees = false;
+// true si seul son propre enregistrement, fait sans réaffichage, reste à
+// afficher (conserverAffichage) : pas d'avis de mise à jour.
+let retardPropre = false;
 let dernierDossierConsulte = '';
 let liveRefreshTimer = null;
 let liveRefreshRunning = false;
@@ -4419,11 +4512,16 @@ function saisieEnCours() {
         || Boolean(document.getElementById('modify-results')?.contains(active));
 }
 
+/** true si des modifications d'un autre utilisateur attendent d'être affichées. */
+function modificationsDAutrui() {
+    return donneesNonAffichees && !retardPropre;
+}
+
 function differerLiveRefresh() {
     liveRefreshPending = true;
     // Pendant son propre enregistrement, le signal n'est que l'écho de
     // celui-ci : pas de message, l'enregistrement réaffiche de lui-même.
-    if (saisieEnCours() && !enregistrementEnCours()) afficherAvisMiseAJour(true);
+    if (saisieEnCours() && !enregistrementEnCours() && !retardPropre) afficherAvisMiseAJour(true);
 }
 
 function finLiveRefresh() {
@@ -4449,7 +4547,9 @@ async function runLiveRefresh() {
         liveRefreshRelance = true;
         return;
     }
-    if (saisieEnCours() || enregistrementEnCours()) {
+    // Après un enregistrement sans réaffichage, on charge quand même : seules
+    // les données disent si le signal est son écho ou vient de quelqu'un d'autre.
+    if (enregistrementEnCours() || (saisieEnCours() && !retardPropre)) {
         differerLiveRefresh();
         return;
     }
