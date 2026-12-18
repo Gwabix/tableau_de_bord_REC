@@ -1138,6 +1138,12 @@ tr:hover {
     cursor: pointer;
 }
 
+.btn-traite[data-traite="annuler"] {
+    border-color: #a6a6a6;
+    background-color: #ffffff8c;
+    color: #404040;
+}
+
 .btn-traite:hover:not(:disabled),
 .btn-traite:focus-visible {
     background-color: #174040;

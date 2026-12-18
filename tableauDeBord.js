@@ -4633,7 +4633,7 @@ function equiperBoutonsTraite(container, reunion) {
         if (traite) {
             const date = document.createElement('span');
             date.className = 'traite-date';
-            date.textContent = `le ${formatDateShort(dossier.Traite)}`;
+            date.append('Traité le', document.createElement('br'), formatDateShort(dossier.Traite));
             bloc.append(date);
         }
         bloc.append(bouton);
