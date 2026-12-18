@@ -1237,6 +1237,9 @@ function attachEventListeners() {
         });
     }
 
+    window.addEventListener('beforeprint', preparerImpression);
+    window.addEventListener('afterprint', terminerImpression);
+
     // Panneau de paramètres (⚙️)
     initSettingsPanel();
 
@@ -2514,8 +2517,59 @@ function printConsultResults() {
     window.print();
 }
 
-function printReunionResults() {
+async function printReunionResults() {
+    // Un changement d'état tout juste choisi doit figurer sur la feuille
+    await terminerSaisieReunion();
     window.print();
+}
+
+// ----------------------------------------
+// Mise en page imprimée
+//
+// Une liste à choix multiple ou un champ de date s'imprime tel qu'à l'écran
+// (liste tronquée, ascenseur, icône). Le temps de l'impression, chacun est
+// précédé de sa valeur en texte, que le CSS affiche à sa place. Branché sur
+// beforeprint : vaut aussi pour Ctrl+P.
+// ----------------------------------------
+
+/** Titre de la feuille : la sélection, dont les menus ne sont pas imprimés. */
+function titreImpression() {
+    const choix = id => {
+        const select = document.getElementById(id);
+        return select?.value ? select.selectedOptions[0].textContent : '';
+    };
+    const intituler = (debut, texte) => (texte ? `${debut} ${texte}` : '');
+
+    const onglet = document.querySelector('.tab-button.active')?.dataset.tab;
+    if (onglet === 'reunion') return intituler('Réunion du', choix('reunion-date-select'));
+    if (onglet !== 'consulter') return '';
+
+    switch (document.querySelector('input[name="consult-type"]:checked')?.value) {
+        case 'date': return intituler('Réunion du', choix('consult-date-select'));
+        case 'echeance': return intituler('Échéance du', choix('consult-echeance-select'));
+        case 'porteur': return intituler('Porteur :', choix('consult-porteur-select'));
+        default: return intituler('Dossier :', document.getElementById('consult-dossier-input')?.value.trim());
+    }
+}
+
+function preparerImpression() {
+    terminerImpression();
+    document.getElementById('titre-impression').textContent = titreImpression();
+
+    document.querySelectorAll('td select[multiple], td input[type="date"]').forEach(champ => {
+        const valeur = document.createElement('span');
+        valeur.className = 'valeur-impression';
+        if (champ.multiple) {
+            valeur.textContent = [...champ.selectedOptions].map(opt => opt.value).join(', ');
+        } else if (champ.value) {
+            valeur.textContent = formatDateShort(Date.parse(champ.value) / 1000);
+        }
+        champ.before(valeur);
+    });
+}
+
+function terminerImpression() {
+    document.querySelectorAll('.valeur-impression').forEach(el => el.remove());
 }
 
 function toggleClearButton(buttonId, inputValue) {
@@ -2831,7 +2885,9 @@ function buildDossierTable(dossiers, columns, traites = []) {
 
     const body = `<tbody>${lignes(dossiers)}</tbody>`;
     const bodyTraites = traites.length === 0 ? '' : '<tbody>'
-        + `<tr class="traites-titre"><td colspan="${columns.length}">Traités (${traites.length})</td></tr>`
+        // Dernière cellule à part : la colonne « change » n'est pas imprimée
+        + `<tr class="traites-titre"><td colspan="${columns.length - 1}">Traités (${traites.length})</td>`
+        + '<td data-col="change"></td></tr>'
         + `${lignes(traites)}</tbody>`;
 
     return `<table class="dossiers-editable">${head}${body}${bodyTraites}</table>`;

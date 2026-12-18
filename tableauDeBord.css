@@ -772,36 +772,6 @@ tr:hover {
     margin-bottom: 10px;
 }
 
-/* Impression */
-@media print {
-
-    .tabs,
-    .consult-selector,
-    .form-group,
-    .button-group,
-    #consult-print-button-container,
-    #reunion-print-button-container,
-    .defilement-horizontal {
-        display: none !important;
-    }
-
-    .section {
-        page-break-inside: avoid;
-    }
-
-    table {
-        page-break-inside: auto;
-        /* Le min-width posé par le JS déborderait de la page (rien ne défile
-           sur papier) : à l'impression, la colonne Actions se resserre. */
-        min-width: 0 !important;
-    }
-
-    tr {
-        page-break-inside: avoid;
-        page-break-after: auto;
-    }
-}
-
 /* Responsive */
 @media (max-width: 768px) {
     .container {
@@ -935,12 +905,6 @@ tr:hover {
 
 .live-update-notice[hidden] {
     display: none;
-}
-
-@media print {
-    .live-update-notice {
-        display: none !important;
-    }
 }
 
 /* ===== Panneau de paramètres (⚙️) ===== */
@@ -1259,8 +1223,178 @@ tr:hover {
     flex-wrap: wrap;
 }
 
+/* ===== Impression =====
+   Lisible en portrait comme en paysage : colonnes en pourcentage de la page,
+   « Actions » prenant le reste. Les !important priment sur les largeurs d'écran
+   et sur les styles en ligne (couleurs d'état, min-width posé par le JS).
+   Les valeurs des champs sont posées par preparerImpression (JS). */
+
+.titre-impression,
+.valeur-impression {
+    display: none;
+}
+
+@page {
+    margin: 12mm;
+}
+
 @media print {
-    .traite-bloc {
+    .tabs,
+    .consult-selector,
+    .form-group,
+    .section-choix,
+    .button-group,
+    .defilement-horizontal,
+    .autosave-status,
+    .live-update-notice,
+    .modal-backdrop,
+    .sort-indicator,
+    th[data-col="change"],
+    td[data-col="change"] {
+        display: none !important;
+    }
+
+    body,
+    .container {
+        min-height: 0;
+        max-width: none;
+        padding: 0;
+        background-color: #ffffff;
+        font-size: 9pt;
+        line-height: 1.35;
+    }
+
+    /* Sinon, une impression lancée pendant l'apparition de l'onglet est blanche */
+    .tab-content.active {
+        animation: none;
+    }
+
+    .titre-impression:not(:empty) {
+        display: block;
+        margin-bottom: 5mm;
+        font-size: 15pt;
+    }
+
+    .consult-results {
+        margin-top: 0;
+    }
+
+    .section {
+        margin-bottom: 7mm;
+        padding: 0;
+        border: none;
+        border-radius: 0;
+        background-color: transparent;
+    }
+
+    .section-title {
+        margin-bottom: 2mm;
+        font-size: 12pt;
+        break-after: avoid;
+    }
+
+    .no-results {
+        padding: 0;
+        color: #444444;
+        text-align: left;
+    }
+
+    .table-container {
+        margin-top: 0;
+        padding-right: 1px; /* bord droit du tableau, rogné sinon */
+        overflow: visible;
+        border-radius: 0;
+    }
+
+    table {
+        min-width: 0 !important;
+    }
+
+    tr,
+    .traites-titre {
+        break-inside: avoid;
+    }
+
+    .traites-titre {
+        break-after: avoid;
+    }
+
+    th,
+    td {
+        padding: 1.5mm 1mm;
+        border: 1px solid #999999 !important;
+        white-space: normal;
+    }
+
+    /* Fonds clairs : la couleur reste sur la seule colonne État, imprimée même
+       si « Graphiques d'arrière-plan » est décoché dans le navigateur. */
+    tr,
+    th,
+    td {
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+    }
+
+    thead,
+    thead th {
+        background-color: #e3ebeb !important;
+        color: #000000 !important;
+        font-size: 8pt;
+    }
+
+    tbody td {
+        background-color: #ffffff !important;
+        color: #000000 !important;
+    }
+
+    tbody td[data-col="etat"] {
+        background-color: transparent !important;
+        color: inherit !important;
+    }
+
+    tbody .traites-titre td {
+        background-color: #eeeeee !important;
+        text-align: left;
+    }
+
+    td:nth-child(3) {
+        text-align: left;
+        white-space: pre-wrap;
+    }
+
+    th[data-col="dossier"],
+    td[data-col="dossier"] {
+        width: 17% !important;
+    }
+
+    th[data-col="porteurs"],
+    td[data-col="porteurs"] {
+        width: 14% !important;
+    }
+
+    th[data-col="echeance"],
+    td[data-col="echeance"],
+    th[data-col="date-reunion"],
+    td[data-col="date-reunion"] {
+        width: 10% !important;
+    }
+
+    th[data-col="etat"],
+    td[data-col="etat"] {
+        width: 11% !important;
+    }
+
+    th[data-col="date-enr"],
+    td[data-col="date-enr"] {
+        width: 15% !important;
+    }
+
+    .valeur-impression {
+        display: inline;
+    }
+
+    .valeur-impression + select,
+    .valeur-impression + input {
         display: none;
     }
 }
