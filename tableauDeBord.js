@@ -439,8 +439,10 @@ async function loadAllTables({ silencieux = false } = {}) {
             Actions_a_mettre_en_uvre_etapes: odjTable.Actions_a_mettre_en_uvre_etapes[index] || '',
             Echeance: odjTable.Echeance[index],
             Etat: odjTable.Etat[index],
-            Enregistrement: odjTable.Enregistrement[index]
+            Enregistrement: odjTable.Enregistrement[index],
+            Traite: typeof odjTable.Traite?.[index] === 'number' ? odjTable.Traite[index] : null
         }));
+        colonneTraite = Array.isArray(odjTable.Traite);
 
         tablesData.Agenda = agendaTable.id.map((id, index) => ({
             id: id,
@@ -452,7 +454,7 @@ async function loadAllTables({ silencieux = false } = {}) {
         // propre enregistrement). Tout chargement qui apporte du nouveau rend
         // l'affichage périmé, jusqu'à ce qu'un réaffichage le déclare à jour.
         const signature = JSON.stringify([
-            tablesData.ODJ, tablesData.Agenda,
+            tablesData.ODJ, tablesData.Agenda, colonneTraite,
             columnChoices.etats, columnChoices.porteurs, columnChoices.etatColors, etatRoles
         ]);
         if (signature !== tablesSignature) {
@@ -938,7 +940,8 @@ async function removeDuplicateRecords() {
             Porteur_s_: record.Porteur_s_,
             Actions_a_mettre_en_uvre_etapes: record.Actions_a_mettre_en_uvre_etapes,
             Echeance: record.Echeance,
-            Etat: record.Etat
+            Etat: record.Etat,
+            Traite: record.Traite
         });
 
         if (!duplicateGroups.has(key)) {
@@ -979,6 +982,7 @@ function odjRecordsEqual(a, b) {
         && (a.ID_Dossier || '') === (b.ID_Dossier || '')
         && (a.Echeance ?? null) === (b.Echeance ?? null)
         && (a.Etat || '') === (b.Etat || '')
+        && (a.Traite ?? null) === (b.Traite ?? null)
         && (a.Actions_a_mettre_en_uvre_etapes || '').trim() === (b.Actions_a_mettre_en_uvre_etapes || '').trim()
         && pa.length === pb.length && pa.every((v, i) => v === pb[i]);
 }
@@ -1117,6 +1121,7 @@ function attachEventListeners() {
         tabReunion.addEventListener('focusout', handleReunionAutoSaveEvent);
         tabReunion.addEventListener('change', handleReunionAutoSaveEvent);
         tabReunion.addEventListener('input', handleReunionAutoSaveEvent);
+        tabReunion.addEventListener('click', handleTraiteClick);
     }
 
     const tabModifier = document.getElementById('tab-modifier');
@@ -1234,6 +1239,9 @@ function attachEventListeners() {
 
     // Panneau de paramètres (⚙️)
     initSettingsPanel();
+
+    // Modales de « Traité » (onglet Réunion)
+    initTraiteModals();
 }
 
 async function switchTab(event) {
@@ -1258,6 +1266,8 @@ async function switchTab(event) {
     // Recharger les données pour refléter les ajouts / modifications récents
     // (ex. un dossier saisi doit apparaître immédiatement dans « Réunion »).
     await refreshActiveTabData(targetTab);
+
+    if (targetTab === 'reunion') void proposerColonneTraite();
 }
 
 /**
@@ -2806,19 +2816,25 @@ function buildDossierCell(dossier, col) {
  * Génère un tableau complet <table>…</table> pour une liste de dossiers.
  * @param {object[]} dossiers
  * @param {string[]} columns - clés de colonnes, dans l'ordre d'affichage
+ * @param {object[]} [traites] - dossiers traités, regroupés en bas du tableau
  */
-function buildDossierTable(dossiers, columns) {
+function buildDossierTable(dossiers, columns, traites = []) {
     const head = '<thead><tr>'
         + columns.map(col => `<th data-col="${escapeHtmlAttribute(col)}">${escapeHtml(DOSSIER_COLUMN_LABELS[col] || '')}</th>`).join('')
         + '</tr></thead>';
 
-    const body = '<tbody>' + dossiers.map(dossier => {
+    const lignes = liste => liste.map(dossier => {
         return `<tr${etatStyleAttr(dossier.Etat || '')} data-dossier-id="${escapeHtmlAttribute(dossier.id)}">`
             + columns.map(col => buildDossierCell(dossier, col)).join('')
             + '</tr>';
     }).join('');
 
-    return `<table class="dossiers-editable">${head}${body}</table>`;
+    const body = `<tbody>${lignes(dossiers)}</tbody>`;
+    const bodyTraites = traites.length === 0 ? '' : '<tbody>'
+        + `<tr class="traites-titre"><td colspan="${columns.length}">Traités (${traites.length})</td></tr>`
+        + `${lignes(traites)}</tbody>`;
+
+    return `<table class="dossiers-editable">${head}${body}${bodyTraites}</table>`;
 }
 
 /**
@@ -3794,7 +3810,12 @@ function signalerDossiersDisparus(noms) {
 /** Données d'une nouvelle version du dossier, à partir des valeurs fusionnées. */
 function donneesVersion(analyse, dateReunion) {
     const f = analyse.fusion;
+    // Même réunion : la nouvelle version reste traitée. Autre réunion : à traiter.
+    const traite = colonneTraite
+        ? { Traite: versionALaReunion(analyse.actuel, dateReunion)?.Traite ?? null }
+        : {};
     return {
+        ...traite,
         Date_de_la_reunion: dateReunion,
         Dossier: f.Dossier || analyse.actuel.Dossier,
         ID_Dossier: analyse.actuel.ID_Dossier || '',
@@ -3983,36 +4004,16 @@ function reunionDisplayData() {
     // Créer un Set des noms de dossiers présents dans l'ODJ
     const odjDossierNames = new Set(odjDossiers.map(d => d.Dossier));
 
-    // Récupérer les dossiers avec échéance correspondant à la date de réunion
-    let dossierEcheance = tablesData.ODJ.filter(o => o.Echeance == numDateValue && o.Date_de_la_reunion != numDateValue);
-    // Garder uniquement la dernière version de chaque dossier
-    dossierEcheance = getLatestEntriesPerDossier(dossierEcheance);
-    // Exclure les dossiers dont le dernier état est « clôturé »
-    dossierEcheance = dossierEcheance.filter(d => (d.Etat || '') !== etatRoles.cloture);
-    // Exclure les dossiers déjà présents dans l'ODJ
-    dossierEcheance = dossierEcheance.filter(d => !odjDossierNames.has(d.Dossier));
+    // Dossiers à échéance et échus, sauf ceux déjà présents dans l'ODJ
+    let dossierEcheance = dossiersAEcheance(numDateValue).filter(d => !odjDossierNames.has(d.Dossier));
+    let dossierExpired = dossiersEchus(numDateValue).filter(d => !odjDossierNames.has(d.Dossier));
 
-    // Récupérer les dossiers échus non clôturés
-    // Inclus : échéance passée, OU échéance non définie mais réunion d'origine antérieure
-    const reunionNum = typeof numDateValue === 'number' ? numDateValue : Number.parseFloat(numDateValue);
-    let dossierExpired = tablesData.ODJ.filter(o => {
-        // Pas de date de réunion ou réunion non antérieure → exclure
-        const dateReunionNum = typeof o.Date_de_la_reunion === 'number' ? o.Date_de_la_reunion : Number.parseFloat(o.Date_de_la_reunion);
-        if (Number.isNaN(dateReunionNum) || dateReunionNum >= reunionNum) return false;
-
-        // Échéance non définie : inclure (dossier d'une réunion passée sans échéance)
-        if (o.Echeance === null || o.Echeance === undefined || o.Echeance === '') return true;
-
-        // Échéance définie : inclure seulement si elle est antérieure à la réunion sélectionnée
-        const echeanceNum = typeof o.Echeance === 'number' ? o.Echeance : Number.parseFloat(o.Echeance);
-        return !Number.isNaN(echeanceNum) && echeanceNum < reunionNum;
-    });
-    // Garder uniquement la dernière version de chaque dossier (avant de filtrer l'état)
-    dossierExpired = getLatestEntriesPerDossier(dossierExpired);
-    // Exclure les dossiers dont le dernier état est « clôturé »
-    dossierExpired = dossierExpired.filter(d => (d.Etat || '') !== etatRoles.cloture);
-    // Exclure les dossiers déjà présents dans l'ODJ
-    dossierExpired = dossierExpired.filter(d => !odjDossierNames.has(d.Dossier));
+    // Un dossier traité reste dans la liste où il a été traité
+    const parListe = { odj: [], echeance: [], echus: [] };
+    odjDossiers.forEach(d => parListe[listeDOrigine(d, numDateValue)].push(d));
+    odjDossiers = parListe.odj;
+    dossierEcheance = [...dossierEcheance, ...parListe.echeance];
+    dossierExpired = [...dossierExpired, ...parListe.echus];
 
     displayODJ(odjDossiers, numDateValue);
     displayDossierEcheance(dossierEcheance, numDateValue);
@@ -4029,6 +4030,42 @@ function reunionDisplayData() {
     }
 }
 
+/** Dossiers non clôturés dont l'échéance tombe à la réunion, inscrits à une autre. */
+function dossiersAEcheance(reunion) {
+    const dossiers = tablesData.ODJ.filter(o => o.Echeance == reunion && o.Date_de_la_reunion != reunion);
+    return getLatestEntriesPerDossier(dossiers).filter(d => (d.Etat || '') !== etatRoles.cloture);
+}
+
+/**
+ * Dossiers échus non clôturés à la date de la réunion.
+ * Inclus : échéance passée, OU échéance non définie mais réunion d'origine antérieure.
+ */
+function dossiersEchus(reunionNum) {
+    const dossiers = tablesData.ODJ.filter(o => {
+        // Pas de date de réunion ou réunion non antérieure → exclure
+        const dateReunionNum = typeof o.Date_de_la_reunion === 'number' ? o.Date_de_la_reunion : Number.parseFloat(o.Date_de_la_reunion);
+        if (Number.isNaN(dateReunionNum) || dateReunionNum >= reunionNum) return false;
+
+        // Échéance non définie : inclure (dossier d'une réunion passée sans échéance)
+        if (o.Echeance === null || o.Echeance === undefined || o.Echeance === '') return true;
+
+        // Échéance définie : inclure seulement si elle est antérieure à la réunion sélectionnée
+        const echeanceNum = typeof o.Echeance === 'number' ? o.Echeance : Number.parseFloat(o.Echeance);
+        return !Number.isNaN(echeanceNum) && echeanceNum < reunionNum;
+    });
+    // Dernière version de chaque dossier avant de filtrer l'état
+    return getLatestEntriesPerDossier(dossiers).filter(d => (d.Etat || '') !== etatRoles.cloture);
+}
+
+/** Remplit une section : dossiers à traiter, puis dossiers traités en bas de liste. */
+function afficherListeReunion(container, dossiers, columns, reunion) {
+    const traites = dossiers.filter(d => estTraite(d, reunion));
+    const aTraiter = dossiers.filter(d => !estTraite(d, reunion));
+    container.innerHTML = buildDossierTable(aTraiter, columns, traites);
+    makeFieldsEditable(container);
+    if (colonneTraite) equiperBoutonsTraite(container, reunion);
+}
+
 function displayODJ(dossiers, dateValue) {
     const container = document.getElementById('reunion-odj-table');
     if (!container) return;
@@ -4037,9 +4074,7 @@ function displayODJ(dossiers, dateValue) {
 
     let html = '';
     if (dossiers.length > 0) {
-        html += buildDossierTable(dossiers, ['dossier', 'porteurs', 'actions', 'echeance', 'etat', 'change']);
-        container.innerHTML = html;
-        makeFieldsEditable(container);
+        afficherListeReunion(container, dossiers, ['dossier', 'porteurs', 'actions', 'echeance', 'etat', 'change'], dateValue);
     } else {
         html = '<p class="no-results">Aucun dossier pour cette réunion</p>';
         container.innerHTML = html;
@@ -4055,9 +4090,7 @@ function displayDossierEcheance(dossiers, dateValue) {
 
     let html = '';
     if (dossiers.length > 0) {
-        html += buildDossierTable(dossiers, ['dossier', 'porteurs', 'actions', 'date-reunion', 'etat', 'change']);
-        container.innerHTML = html;
-        makeFieldsEditable(container);
+        afficherListeReunion(container, dossiers, ['dossier', 'porteurs', 'actions', 'date-reunion', 'etat', 'change'], dateValue);
     } else {
         html = '<p class="no-results">Aucun dossier à échéance.</p>';
         container.innerHTML = html;
@@ -4073,9 +4106,7 @@ function displayExpiredDossiers(dossiers, dateValue) {
 
     let html = '';
     if (dossiers.length > 0) {
-        html += buildDossierTable(dossiers, ['dossier', 'porteurs', 'actions', 'echeance', 'date-reunion', 'etat', 'change']);
-        container.innerHTML = html;
-        makeFieldsEditable(container);
+        afficherListeReunion(container, dossiers, ['dossier', 'porteurs', 'actions', 'echeance', 'date-reunion', 'etat', 'change'], dateValue);
     } else {
         html = '<p class="no-results">Aucun dossier échu non clôturé.</p>';
         container.innerHTML = html;
@@ -4458,6 +4489,421 @@ async function saveReunionModifications() {
     } catch (error) {
         console.error('Erreur lors de la sauvegarde:', error);
         showReunionSaveStatus('error');
+    }
+}
+
+// ========================================
+// DOSSIERS TRAITÉS (onglet Réunion)
+// ========================================
+// La colonne facultative Traite (Date) d'ODJ reçoit la date du jour du clic.
+//
+// Règles :
+//  - un dossier est traité à une réunion si sa version datée de cette réunion
+//    porte une date Traite égale ou postérieure à la réunion ;
+//  - traiter un dossier à échéance ou échu l'inscrit à la réunion (nouvelle
+//    version), même sans changement d'état : l'historique garde la trace de
+//    l'examen, et les versions des réunions passées ne bougent pas ;
+//  - un dossier traité reste en bas de la liste où il se trouvait. Son
+//    inscription le ferait sinon passer dans l'ordre du jour : on reconnaît
+//    qu'elle vient du traitement à sa date, celle du jour du clic ;
+//  - avant la date de la réunion, le bouton est inactif : la date du jour serait
+//    antérieure à la réunion et le dossier ne serait pas considéré comme traité.
+//
+// Sans la colonne, rien de tout cela n'est affiché ni écrit ; le widget propose
+// de la créer à l'ouverture de l'onglet (proposerColonneTraite).
+
+// null : pas encore lu ; sinon présence de la colonne Traite dans ODJ.
+let colonneTraite = null;
+let propositionColonneFaite = false;
+// Bouton à qui rendre le focus si l'on renonce dans la modale (clavier).
+let traiteRetourFocus = null;
+
+/** Dernière version du dossier datée de cette réunion (null si non inscrit). */
+function versionALaReunion(dossier, reunion) {
+    return derniereVersion(versionsDuDossier(dossier).filter(r => r.Date_de_la_reunion === reunion));
+}
+
+function estTraite(dossier, reunion) {
+    return dossier.Date_de_la_reunion === reunion && dossier.Traite !== null && dossier.Traite >= reunion;
+}
+
+/** Jour local d'un instant, au format des colonnes Date (minuit UTC). */
+function jourCalendaireTs(instant) {
+    const d = new Date(instant * 1000);
+    return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 1000;
+}
+
+/**
+ * Liste où afficher un dossier inscrit à la réunion.
+ * @returns {'odj'|'echeance'|'echus'}
+ */
+function listeDOrigine(dossier, reunion) {
+    if (!estTraite(dossier, reunion)) return 'odj';
+
+    const inscription = Math.min(...versionsDuDossier(dossier)
+        .filter(r => r.Date_de_la_reunion === reunion)
+        .map(r => r.Enregistrement || 0));
+    if (jourCalendaireTs(inscription) !== dossier.Traite) return 'odj';
+
+    if (dossiersAEcheance(reunion).some(d => memeDossier(d, dossier))) return 'echeance';
+    if (dossiersEchus(reunion).some(d => memeDossier(d, dossier))) return 'echus';
+    return 'odj';
+}
+
+/** Ajoute le bouton « Traité » ou « Annuler » sous le choix d'état de chaque ligne. */
+function equiperBoutonsTraite(container, reunion) {
+    const reunionAVenir = reunion > todayCalendarTs();
+
+    container.querySelectorAll('td[data-col="change"]').forEach(td => {
+        const dossier = tablesData.ODJ.find(d => d.id == td.closest('tr').dataset.dossierId);
+        if (!dossier) return;
+
+        const traite = estTraite(dossier, reunion);
+        const action = traite ? 'Remettre à traiter' : 'Marquer comme traité';
+        const bouton = document.createElement('button');
+        bouton.type = 'button';
+        bouton.className = 'btn-traite';
+        bouton.dataset.traite = traite ? 'annuler' : 'traiter';
+        bouton.textContent = traite ? 'Annuler' : 'Traité';
+        bouton.title = action;
+        bouton.setAttribute('aria-label', `${action} : ${dossier.Dossier || '(sans nom)'}`);
+        if (reunionAVenir) {
+            bouton.disabled = true;
+            bouton.title = 'Disponible à partir du jour de la réunion';
+        }
+
+        const bloc = document.createElement('div');
+        bloc.className = 'traite-bloc';
+        if (traite) {
+            const date = document.createElement('span');
+            date.className = 'traite-date';
+            date.textContent = `le ${formatDateShort(dossier.Traite)}`;
+            bloc.append(date);
+        }
+        bloc.append(bouton);
+        td.append(bloc);
+    });
+}
+
+/** Enregistre la saisie en attente, puis attend la fin de tout enregistrement. */
+async function terminerSaisieReunion() {
+    await flushReunionAutoSave();
+    while (reunionAutoSaveInFlight) await new Promise(resolve => setTimeout(resolve, 50));
+}
+
+async function handleTraiteClick(event) {
+    const bouton = event.target.closest('button[data-traite]');
+    if (!bouton || bouton.disabled) return;
+
+    const id = bouton.closest('tr')?.dataset.dossierId;
+    const dossier = tablesData.ODJ.find(d => d.id == id);
+    const reunion = Number.parseFloat(document.getElementById('reunion-date-select')?.value);
+    if (!dossier || !Number.isFinite(reunion)) return;
+
+    // Le focus laissé sur le bouton passerait pour une saisie dans le tableau
+    // et retarderait le réaffichage. Au clavier, il y revient si l'on renonce.
+    const retour = event.detail === 0 ? bouton : null;
+    bouton.blur();
+
+    const cible = { ...dossier };
+    if (bouton.dataset.traite === 'annuler') {
+        await ecrireTraitement(() => annulerTraitement(cible, reunion));
+        return;
+    }
+    await terminerSaisieReunion();
+    ouvrirModaleTraite(cible, reunion, retour);
+}
+
+/**
+ * Écrit un traitement ou son annulation, données rechargées juste avant, puis
+ * réaffiche l'onglet.
+ * @param {function(): Promise<boolean>} ecrire renvoie false si rien n'est écrit
+ */
+async function ecrireTraitement(ecrire) {
+    await terminerSaisieReunion();
+    reunionAutoSaveInFlight = true;
+    showReunionSaveStatus('saving');
+    try {
+        if (!await loadAllTables()) throw new Error('Rechargement des tables impossible');
+        const autrui = modificationsDAutrui();
+        const ecrit = await ecrire();
+
+        await loadAllTables();
+        if (await removeNoOpLatestRecords()) {
+            await loadAllTables();
+        }
+        // Une saisie commencée entre-temps dans une autre ligne est gardée
+        if (!conserverAffichage([], autrui)) {
+            populateConsultSelectors();
+            refreshReunionView();
+            donneesNonAffichees = false;
+        }
+        showReunionSaveStatus(ecrit ? 'saved' : 'idle');
+    } catch (error) {
+        console.error('Erreur lors du traitement du dossier :', error);
+        showReunionSaveStatus('error');
+    } finally {
+        reunionAutoSaveInFlight = false;
+        reprendreLiveRefresh();
+    }
+}
+
+/**
+ * Marque un dossier comme traité à la réunion.
+ * @param {object} cible le dossier, tel qu'affiché au moment du clic
+ * @param {number} reunion
+ * @param {string|null} etat nouvel état, ou null pour conserver l'état actuel
+ */
+async function traiterDossier(cible, reunion, etat) {
+    const inscrite = versionALaReunion(cible, reunion);
+    const base = inscrite || tablesData.ODJ.find(r => r.id === cible.id);
+    if (!base) {
+        signalerDossiersDisparus([cible.Dossier || '(sans nom)']);
+        return false;
+    }
+
+    if (etat !== null && etat === etatRoles.supprimer) {
+        const { status } = await confirmAndDeleteDossiers([{ dossier: base, nom: base.Dossier }]);
+        return status === 'deleted';
+    }
+
+    const champs = { Traite: todayCalendarTs() };
+    const changeEtat = etat !== null && etat !== (base.Etat || '');
+    if (inscrite && !changeEtat) {
+        await grist.docApi.applyUserActions([['UpdateRecord', 'ODJ', inscrite.id, champs]]);
+        return true;
+    }
+
+    const maintenant = Date.now() / 1000;
+    const duJour = changeEtat ? findTodayRecord(base, reunion) : null;
+    if (duJour) {
+        await grist.docApi.applyUserActions([
+            ['UpdateRecord', 'ODJ', duJour.id, { ...champs, Etat: etat, Enregistrement: maintenant }]
+        ]);
+        return true;
+    }
+
+    await ensureAgendaDateExists(reunion);
+    await grist.docApi.applyUserActions([['AddRecord', 'ODJ', null, {
+        ...champs,
+        Date_de_la_reunion: reunion,
+        Dossier: base.Dossier,
+        ID_Dossier: base.ID_Dossier || '',
+        Porteur_s_: ['L', ...getDossierPorteurs(base)],
+        Actions_a_mettre_en_uvre_etapes: base.Actions_a_mettre_en_uvre_etapes || '',
+        Echeance: base.Echeance ?? null,
+        Etat: (changeEtat ? etat : base.Etat) || null,
+        Enregistrement: maintenant
+    }]]);
+    return true;
+}
+
+/**
+ * Remet un dossier à traiter. L'inscription créée par le traitement est retirée
+ * si elle n'a rien apporté (identique à une autre version) : le dossier
+ * retrouve alors sa liste. Sinon, il reste inscrit à la réunion.
+ */
+async function annulerTraitement(cible, reunion) {
+    const inscrite = versionALaReunion(cible, reunion);
+    if (!inscrite) return false;
+
+    const versions = versionsDuDossier(inscrite);
+    const inutile = listeDOrigine(inscrite, reunion) !== 'odj'
+        && versions.filter(r => r.Date_de_la_reunion === reunion).length === 1
+        && versions.some(r => r.id !== inscrite.id && odjRecordsEqual(r, {
+            ...inscrite, Date_de_la_reunion: r.Date_de_la_reunion, Traite: r.Traite
+        }));
+    await grist.docApi.applyUserActions([inutile
+        ? ['RemoveRecord', 'ODJ', inscrite.id]
+        : ['UpdateRecord', 'ODJ', inscrite.id, { Traite: null }]]);
+    return true;
+}
+
+// --- Modale « Dossier traité » : choix de l'état ---
+
+function initTraiteModals() {
+    equiperModale('traite-modal', fermerModaleTraite);
+    equiperModale('colonne-modal', fermerModaleColonne);
+
+    const surClic = {
+        'traite-close': fermerModaleTraite,
+        'traite-cancel': fermerModaleTraite,
+        'colonne-oui': creerColonneTraite,
+        'colonne-non': () => afficherEtapeColonne('confirmation'),
+        'colonne-plus-tard': fermerModaleColonne,
+        'colonne-retour': () => afficherEtapeColonne('question'),
+        'colonne-confirmer': refuserColonneTraite
+    };
+    for (const [id, action] of Object.entries(surClic)) {
+        document.getElementById(id)?.addEventListener('click', () => action());
+    }
+}
+
+/** Échap et clic sur le fond ferment ; Tab reste dans la modale. */
+function equiperModale(id, fermer) {
+    const backdrop = document.getElementById(id);
+    if (!backdrop) return;
+    backdrop.addEventListener('click', event => {
+        if (event.target === backdrop) fermer();
+    });
+    backdrop.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            event.stopPropagation();
+            fermer();
+        } else if (event.key === 'Tab') {
+            trapModalFocus(event, backdrop);
+        }
+    });
+}
+
+function ouvrirModaleTraite(cible, reunion, retour) {
+    const backdrop = document.getElementById('traite-modal');
+    const liste = document.getElementById('traite-etats');
+    if (!backdrop || !liste) return;
+
+    const courant = versionALaReunion(cible, reunion) || tablesData.ODJ.find(r => r.id === cible.id);
+    if (!courant) {
+        signalerDossiersDisparus([cible.Dossier || '(sans nom)']);
+        return;
+    }
+    const actuel = courant.Etat || '';
+    document.getElementById('traite-dossier').textContent = courant.Dossier || '(sans nom)';
+
+    const choisir = etat => {
+        traiteRetourFocus = null;
+        fermerModaleTraite();
+        void ecrireTraitement(() => traiterDossier(cible, reunion, etat));
+    };
+    const ajouterBouton = (ligne, classe, libelle, etat) => {
+        const bouton = document.createElement('button');
+        bouton.type = 'button';
+        bouton.className = classe;
+        bouton.textContent = libelle;
+        bouton.addEventListener('click', () => choisir(etat));
+        ligne.append(bouton);
+        return bouton;
+    };
+
+    const etats = getEtatDropdownOrder();
+    // État vide, ou retiré des paramètres : affiché quand même, en tête.
+    if (!etats.includes(actuel)) etats.unshift(actuel);
+
+    liste.textContent = '';
+    let conserver = null;
+    etats.forEach(etat => {
+        const ligne = document.createElement('div');
+        ligne.className = 'traite-ligne';
+        const estActuel = etat === actuel;
+        const bouton = ajouterBouton(ligne, 'traite-etat', etat || 'Sans état', estActuel ? null : etat);
+        applyEtatStyle(bouton, etat);
+        if (estActuel) {
+            ligne.classList.add('traite-ligne-actuelle');
+            const repere = document.createElement('span');
+            repere.className = 'traite-repere';
+            repere.textContent = 'État actuel';
+            bouton.append(repere);
+            conserver = ajouterBouton(ligne, 'btn-primary', 'Conserver', null);
+            conserver.id = 'traite-conserver';
+        }
+        liste.append(ligne);
+    });
+
+    traiteRetourFocus = retour;
+    backdrop.hidden = false;
+    conserver.focus();
+}
+
+function fermerModaleTraite() {
+    const backdrop = document.getElementById('traite-modal');
+    if (backdrop) backdrop.hidden = true;
+    if (traiteRetourFocus?.isConnected) traiteRetourFocus.focus();
+    traiteRetourFocus = null;
+}
+
+// --- Modale de création de la colonne Traite ---
+
+/** Le refus ne vaut que pour cette personne (navigateur) et ce document. */
+async function cleRefusColonne() {
+    let doc = '';
+    try {
+        doc = await grist.docApi.getDocName();
+    } catch (error) {
+        console.warn('Nom du document illisible', error);
+    }
+    return `rec-colonne-traite-refusee:${doc}`;
+}
+
+/**
+ * Propose de créer la colonne, une fois par ouverture du widget. Seulement aux
+ * personnes qui peuvent lire la structure du document : les autres n'ont pas
+ * non plus le droit de la modifier.
+ */
+async function proposerColonneTraite() {
+    if (colonneTraite !== false || propositionColonneFaite || columnChoices.source !== 'grist') return;
+    propositionColonneFaite = true;
+
+    const cle = await cleRefusColonne();
+    try {
+        if (localStorage.getItem(cle)) return;
+    } catch (error) {
+        console.warn('Préférence illisible', error);
+    }
+
+    const backdrop = document.getElementById('colonne-modal');
+    if (!backdrop) return;
+    backdrop.hidden = false;
+    afficherEtapeColonne('question');
+}
+
+function afficherEtapeColonne(etape) {
+    document.querySelectorAll('#colonne-modal [data-etape]').forEach(el => {
+        el.hidden = el.dataset.etape !== etape;
+    });
+    document.getElementById('colonne-erreur').hidden = true;
+    document.getElementById(etape === 'question' ? 'colonne-oui' : 'colonne-confirmer').focus();
+}
+
+function fermerModaleColonne() {
+    const backdrop = document.getElementById('colonne-modal');
+    if (backdrop) backdrop.hidden = true;
+}
+
+async function refuserColonneTraite() {
+    fermerModaleColonne();
+    const cle = await cleRefusColonne();
+    try {
+        localStorage.setItem(cle, '1');
+    } catch (error) {
+        console.warn('Préférence non mémorisée', error);
+    }
+}
+
+async function creerColonneTraite() {
+    const boutons = [...document.querySelectorAll('#colonne-modal button')];
+    boutons.forEach(b => { b.disabled = true; });
+    try {
+        // Quelqu'un d'autre a pu la créer entre-temps
+        if (!await loadAllTables({ silencieux: true })) throw new Error('Chargement des tables impossible');
+        if (!colonneTraite) {
+            await grist.docApi.applyUserActions([['AddVisibleColumn', 'ODJ', 'Traite', {
+                type: 'Date',
+                label: 'Traité',
+                isFormula: false,
+                widgetOptions: JSON.stringify({ dateFormat: 'DD/MM/YYYY' })
+            }]]);
+            if (!await loadAllTables({ silencieux: true })) throw new Error('Chargement des tables impossible');
+        }
+        fermerModaleColonne();
+        refreshReunionView();
+        donneesNonAffichees = false;
+    } catch (error) {
+        console.error('Création de la colonne Traité impossible :', error);
+        const erreur = document.getElementById('colonne-erreur');
+        erreur.textContent = 'La colonne n\'a pas pu être créée. Vous n\'avez peut-être pas le droit de modifier '
+            + 'la structure du document : demandez à son propriétaire.';
+        erreur.hidden = false;
+    } finally {
+        boutons.forEach(b => { b.disabled = false; });
     }
 }
 

@@ -1149,3 +1149,118 @@ tr:hover {
     /* Le texte injecté conserve ses sauts de ligne (voir openSettings). */
     white-space: pre-line;
 }
+
+/* ===== Dossiers traités (onglet Réunion) ===== */
+
+/* Sous le choix d'état, dans la même cellule : le tableau ne s'élargit pas. */
+.traite-bloc {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px 6px;
+    margin-top: 6px;
+}
+
+.btn-traite {
+    padding: 3px 10px;
+    border: 1px solid #174040;
+    border-radius: 6px;
+    background-color: #ffffff;
+    color: #174040;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.btn-traite:hover:not(:disabled),
+.btn-traite:focus-visible {
+    background-color: #174040;
+    color: #ffffff;
+}
+
+.btn-traite:disabled {
+    border-color: #999999;
+    color: #666666;
+    cursor: not-allowed;
+}
+
+.traite-date {
+    font-size: 12px;
+}
+
+.traites-titre td {
+    padding: 6px 12px;
+    background-color: #dfe7e7;
+    color: #174040;
+    font-weight: 600;
+    text-align: left;
+}
+
+.traite-aide {
+    margin-bottom: 14px;
+}
+
+.traite-etats {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.traite-ligne {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+}
+
+.traite-etat {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+    padding: 10px 14px;
+    border: 1px solid #b5b5b5;
+    border-radius: 6px;
+    background-color: #ffffff;
+    color: #262633;
+    font: inherit;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+}
+
+.traite-etat:hover,
+.traite-etat:focus-visible {
+    outline: 3px solid #174040;
+    outline-offset: 1px;
+}
+
+.traite-ligne-actuelle .traite-etat {
+    border: 3px solid #174040;
+}
+
+.traite-repere {
+    flex-shrink: 0;
+    padding: 2px 10px;
+    border-radius: 12px;
+    background-color: #174040;
+    color: #ffffff;
+    font-size: 12px;
+}
+
+.modal-footer[hidden] {
+    display: none;
+}
+
+.modal-footer-colonne {
+    flex-wrap: wrap;
+}
+
+@media print {
+    .traite-bloc {
+        display: none;
+    }
+}

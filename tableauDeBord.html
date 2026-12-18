@@ -343,6 +343,51 @@
         </div>
     </div>
 
+    <!-- Dossier traité : choix de l'état (onglet Réunion) -->
+    <div id="traite-modal" class="modal-backdrop" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="traite-title" aria-describedby="traite-aide">
+            <div class="modal-header">
+                <h2 id="traite-title">Dossier traité : <span id="traite-dossier"></span></h2>
+                <button type="button" class="modal-close" id="traite-close" aria-label="Fermer">×</button>
+            </div>
+            <div class="modal-body">
+                <p class="traite-aide" id="traite-aide">Cliquez sur le nouvel état du dossier, ou conservez l'état
+                    actuel.</p>
+                <div class="traite-etats" id="traite-etats"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-secondary" id="traite-cancel">Annuler</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Création de la colonne Traité (onglet Réunion) -->
+    <div id="colonne-modal" class="modal-backdrop" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="colonne-title">
+            <div class="modal-header">
+                <h2 id="colonne-title">Nouvelle fonctionnalité nécessitant la création d'une colonne</h2>
+            </div>
+            <div class="modal-body">
+                <p data-etape="question">L'onglet Réunion permet maintenant de placer les dossiers en fond de liste
+                    lorsqu'ils ont été traités. Cette fonctionnalité nécessite l'ajout d'une colonne «&nbsp;Traité&nbsp;» à la
+                    table ODJ. Souhaitez-vous que cette colonne soit ajoutée automatiquement&nbsp;?</p>
+                <p data-etape="confirmation" hidden>Cet avertissement ne vous sera plus proposé. La fonctionnalité ne
+                    sera disponible qu'après la création d'une colonne «&nbsp;Traité&nbsp;», de type Date, dans la table ODJ.</p>
+                <p class="settings-error" id="colonne-erreur" role="alert" hidden></p>
+            </div>
+            <div class="modal-footer modal-footer-colonne" data-etape="question">
+                <button type="button" class="btn-primary" id="colonne-oui">Oui, ajouter la colonne
+                    automatiquement</button>
+                <button type="button" class="btn-secondary" id="colonne-non">Non, je le ferai manuellement</button>
+                <button type="button" class="btn-secondary" id="colonne-plus-tard">Demander plus tard</button>
+            </div>
+            <div class="modal-footer" data-etape="confirmation" hidden>
+                <button type="button" class="btn-secondary" id="colonne-retour">Retour</button>
+                <button type="button" class="btn-primary" id="colonne-confirmer">J'ai compris</button>
+            </div>
+        </div>
+    </div>
+
     <script src="https://grist.numerique.gouv.fr/grist-plugin-api.js"></script>
     <script src="tableauDeBord.js"></script>
     <script src="filigrane.js"></script>
